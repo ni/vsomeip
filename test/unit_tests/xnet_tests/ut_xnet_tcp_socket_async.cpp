@@ -462,3 +462,108 @@ TEST_F(xnet_tcp_socket_async_fixture, close_stops_pending_receive_on_idle_connec
     EXPECT_EQ(probe.signal_count(), 1U);
     EXPECT_EQ(completion_ec, boost::asio::error::make_error_code(boost::asio::error::operation_aborted));
 }
+
+TEST_F(xnet_tcp_socket_async_fixture, async_write_sequence_would_block_then_success_reports_success) {
+    auto socket = create_open_socket();
+
+    // Send buffer full once (non-blocking socket), then writable again.
+    g_state.send_results = {-1, 4};
+    g_state.send_error = 13837;
+    g_state.select_result = 1;
+
+    std::array<std::uint8_t, 4> payload{{1, 2, 3, 4}};
+    std::vector<boost::asio::const_buffer> buffers{boost::asio::buffer(payload.data(), payload.size())};
+    xnet_test_utils::async_completion_probe probe;
+    boost::system::error_code completion_ec;
+    std::size_t completion_bytes{0};
+
+    socket->async_write(buffers, [&](boost::system::error_code const& ec, std::size_t bytes) {
+        completion_ec = ec;
+        completion_bytes = bytes;
+        probe.signal();
+    });
+
+    pump_until(probe, std::chrono::milliseconds(350));
+
+    EXPECT_EQ(probe.signal_count(), 1U);
+    xnet_test_utils::expect_success(completion_ec);
+    EXPECT_EQ(completion_bytes, payload.size());
+    EXPECT_EQ(g_state.send_calls, 2);
+}
+
+TEST_F(xnet_tcp_socket_async_fixture, async_write_with_completion_condition_would_block_is_not_an_error) {
+    auto socket = create_open_socket();
+
+    // Partial send, send buffer full, then the rest: would-block must never reach cc or the handler.
+    g_state.send_results = {2, -1, 4};
+    g_state.send_error = 13837;
+    g_state.select_result = 1;
+
+    std::array<std::uint8_t, 6> payload{{1, 2, 3, 4, 5, 6}};
+    std::atomic<int> cc_errors{0};
+    xnet_test_utils::async_completion_probe probe;
+    boost::system::error_code completion_ec;
+    std::size_t completion_bytes{0};
+
+    socket->async_write(
+        boost::asio::buffer(payload.data(), payload.size()),
+        [&](boost::system::error_code const& ec, std::size_t transferred) -> std::size_t {
+            if (ec) {
+                ++cc_errors;
+                return 0;
+            }
+            return payload.size() - transferred;
+        },
+        [&](boost::system::error_code const& ec, std::size_t bytes) {
+            completion_ec = ec;
+            completion_bytes = bytes;
+            probe.signal();
+        });
+
+    pump_until(probe, std::chrono::milliseconds(350));
+
+    EXPECT_EQ(probe.signal_count(), 1U);
+    EXPECT_EQ(cc_errors.load(), 0);
+    xnet_test_utils::expect_success(completion_ec);
+    EXPECT_EQ(completion_bytes, payload.size());
+    EXPECT_EQ(g_state.send_calls, 3);
+}
+
+TEST_F(xnet_tcp_socket_async_fixture, async_write_with_completion_condition_error_runs_cc_on_io_thread_that_may_close_socket) {
+    auto socket = create_open_socket();
+
+    g_state.send_results = {-1};
+    g_state.send_error = 13855; // nxECONNRESET
+
+    std::array<std::uint8_t, 4> payload{{1, 2, 3, 4}};
+    std::thread::id cc_error_thread;
+    boost::system::error_code cc_ec;
+    xnet_test_utils::async_completion_probe probe;
+    boost::system::error_code completion_ec;
+
+    // Like tcp_server_endpoint_impl::connection::write_completion_condition: on error, close the socket.
+    // close() joins the transmit worker, so cc must not run on that worker (self-join -> std::terminate).
+    socket->async_write(
+        boost::asio::buffer(payload.data(), payload.size()),
+        [&](boost::system::error_code const& ec, std::size_t transferred) -> std::size_t {
+            if (ec) {
+                cc_error_thread = std::this_thread::get_id();
+                cc_ec = ec;
+                boost::system::error_code close_ec;
+                socket->close(close_ec);
+                return 0;
+            }
+            return payload.size() - transferred;
+        },
+        [&](boost::system::error_code const& ec, std::size_t) {
+            completion_ec = ec;
+            probe.signal();
+        });
+
+    pump_until(probe, std::chrono::milliseconds(350));
+
+    EXPECT_EQ(probe.signal_count(), 1U);
+    EXPECT_EQ(cc_error_thread, std::this_thread::get_id());
+    EXPECT_EQ(cc_ec, boost::asio::error::make_error_code(boost::asio::error::connection_reset));
+    EXPECT_EQ(completion_ec, boost::asio::error::make_error_code(boost::asio::error::connection_reset));
+}

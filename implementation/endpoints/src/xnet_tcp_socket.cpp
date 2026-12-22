@@ -426,6 +426,8 @@ void xnet_tcp_socket::async_write(std::vector<boost::asio::const_buffer> const& 
                     xnet_socket_helper::post_rw_completion(*its_io, std::move(handler), its_error, is_canceled(its_epoch) ? 0 : total_sent);
                     return;
                 }
+                // Would-block is flow control on a non-blocking socket, not a failure: it must not reach the handler.
+                its_error.clear();
 
                 boost::system::error_code its_wait_error;
                 if (!xnet_socket_helper::wait_socket_ready(its_socket, std::nullopt, boost::asio::ip::tcp::socket::wait_write,
@@ -471,25 +473,23 @@ void xnet_tcp_socket::async_write(boost::asio::const_buffer const& _b, completio
     if (!transmit_worker_.enqueue([this, its_io, its_socket, its_epoch, data, cc = std::move(_cc), handler = std::move(_handler)]() mutable {
         boost::system::error_code its_error;
         std::size_t total_sent = 0;
+        // Like boost::asio::async_write: cc returns the max size of the next write, 0 means done.
+        std::size_t its_max_size = cc(its_error, total_sent);
 
-        while (total_sent < data->size()) {
+        while (total_sent < data->size() && its_max_size > 0) {
             if (is_canceled(its_epoch)) {
                 its_error = boost::asio::error::operation_aborted;
-                total_sent = 0;
                 break;
             }
 
-            const auto its_remaining = data->size() - total_sent;
+            const auto its_remaining = std::min(data->size() - total_sent, its_max_size);
             const auto its_chunk = static_cast<int32_t>(xnet_socket_helper::clamp_size_to_int32(its_remaining));
 
             const auto its_result = xnet_api::nxsend(its_socket, data->data() + total_sent, its_chunk, 0);
 
             if (its_result > 0) {
                 total_sent += static_cast<std::size_t>(its_result);
-                auto next = cc(its_error, total_sent);
-                if (next == 0) {
-                    break;
-                }
+                its_max_size = cc(its_error, total_sent);
                 continue;
             }
 
@@ -502,20 +502,30 @@ void xnet_tcp_socket::async_write(boost::asio::const_buffer const& _b, completio
             if (!xnet_socket_helper::is_would_block_like(its_error)) {
                 break;
             }
+            // Would-block is flow control on a non-blocking socket, not a failure: it must not reach cc or the handler.
+            its_error.clear();
 
-            boost::system::error_code its_wait_error;
             if (!xnet_socket_helper::wait_socket_ready(its_socket, std::nullopt, boost::asio::ip::tcp::socket::wait_write,
-                                                       cancel_epoch_, its_epoch, its_wait_error)) {
-                its_error = its_wait_error;
+                                                       cancel_epoch_, its_epoch, its_error)) {
                 break;
             }
+        }
+
+        if (!its_error) {
+            xnet_socket_helper::post_rw_completion(*its_io, std::move(handler), its_error, total_sent);
+            return;
         }
 
         if (its_error == boost::asio::error::operation_aborted) {
             total_sent = 0;
         }
 
-        xnet_socket_helper::post_rw_completion(*its_io, std::move(handler), its_error, total_sent);
+        // On error cc may close this socket, which joins this worker thread: run it on the handler's executor, never here.
+        auto its_executor = boost::asio::get_associated_executor(handler, its_io->get_executor());
+        boost::asio::post(its_executor, [cc = std::move(cc), handler = std::move(handler), its_error, total_sent]() mutable {
+            (void)cc(its_error, total_sent);
+            handler(its_error, total_sent);
+        });
     })) {
         xnet_socket_helper::post_rw_completion(io_context_, std::move(_handler), boost::asio::error::operation_aborted, 0);
     }
