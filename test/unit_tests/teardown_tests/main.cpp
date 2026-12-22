@@ -3,12 +3,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-#pragma once
+#include "common/test_main.hpp"
 
-namespace vsomeip_v3 {
-
-class remote_subscription;
-
-typedef std::function<void(const std::shared_ptr<remote_subscription>& _subscription)> remote_subscription_callback_t;
-
-} // namespace vsomeip_v3
+int main(int argc, char** argv) {
+    // These are death tests: a failure has to be reported by gtest, not thrown out of it.
+    return test_main(argc, argv, false);
+}

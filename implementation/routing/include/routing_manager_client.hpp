@@ -13,16 +13,11 @@
 #include <span>
 #include <tuple>
 #include <vector>
-#include <condition_variable>
-#include <functional>
-#include <queue>
-#include <unordered_set>
 
 #include <vsomeip/constants.hpp>
 #include <vsomeip/vsomeip_sec.h>
 
 #include "event.hpp"
-#include "serviceinfo.hpp"
 #include "routing_host.hpp"
 #include "eventgroupinfo.hpp"
 #include "routing_manager_host.hpp"
@@ -39,7 +34,6 @@
 #include "event_dispatcher.hpp"
 #include "provider_event.hpp"
 #include "types.hpp"
-#include "../../protocol/include/protocol.hpp"
 #include "../../protocol/include/command_types.hpp"
 #include "../../endpoints/include/local_endpoint_manager_host.hpp"
 #include "../../utility/include/service_instance_map.hpp"
@@ -149,10 +143,26 @@ public:
     bool are_available(available_t& _available, service_t _service, instance_t _instance, major_version_t _major,
                        minor_version_t _minor) const;
 
-    // Registers the handler against the current availability under consumer_mutex_, avoiding the TOCTOU race of a
-    // separate get_availability_state(); for wildcard registrations it also replays the currently available instances.
-    void register_availability_handler(service_t _service, instance_t _instance, major_version_t _major, minor_version_t _minor,
-                                       const std::function<void(bool _is_available)>& _register_handler);
+    // Resolves the current availability for the given key under consumer_mutex_ and hands it to _availability_cb,
+    // so the caller can act on it without racing a change. A wildcard key also yields the instances to replay, for
+    // the caller to deliver to that one handler; on_availability() would reach every matching handler.
+    template<typename Callback>
+    void resolve_availability(service_t _service, instance_t _instance, major_version_t _major, minor_version_t _minor,
+                              Callback&& _availability_cb) const {
+        std::scoped_lock its_lock{consumer_mutex_};
+        if (_service != ANY_SERVICE && _instance != ANY_INSTANCE) {
+            _availability_cb(available_services_.has_available(_service, _instance, _major, _minor), available_t{});
+        } else {
+            // Wildcards can't resolve to a single state, so hand back what is available for the caller to replay.
+            available_t its_replay;
+            available_services_.for_each_available(_service, _instance, _major, _minor,
+                                                   [&its_replay](const local_offering_table::entry& e) {
+                                                       its_replay[e.service][e.instance][e.major] = e.minor;
+                                                       return true;
+                                                   });
+            _availability_cb(false, its_replay);
+        }
+    }
 
 private:
     bool prepare_sending(client_t _client, std::shared_ptr<message> _message, bool _force);
@@ -202,7 +212,8 @@ private:
     void on_stop_offer_service(service_t _service, instance_t _instance, major_version_t _major, minor_version_t _minor,
                                bool _was_available, std::scoped_lock<std::mutex> const& _consumer_lock);
 
-    [[nodiscard]] bool send_pending_commands(std::scoped_lock<std::mutex, std::mutex> const& _consumer_provider_lock);
+    [[nodiscard]] bool send_pending_commands(std::scoped_lock<std::mutex, std::mutex> const& _consumer_provider_lock,
+                                             std::scoped_lock<std::mutex> const& _lock);
 
     bool create_and_start_receiver([[maybe_unused]] std::scoped_lock<std::mutex> const& _lock, client_t _client);
 
@@ -213,9 +224,9 @@ private:
                                          std::scoped_lock<std::mutex> const& _lock);
     void clear_remote_subscriber_count(service_t _service, instance_t _instance, std::scoped_lock<std::mutex> const& _lock);
 
-    void create_placeholder_event_and_subscribe(service_t _service, instance_t _instance, eventgroup_t _eventgroup, event_t _notifier,
-                                                const std::shared_ptr<debounce_filter_impl_t>& _filter, client_t _client,
-                                                std::scoped_lock<std::mutex> const& _lock);
+    [[nodiscard]] bool create_placeholder_event_and_subscribe(service_t _service, instance_t _instance, eventgroup_t _eventgroup,
+                                                              event_t _notifier, const std::shared_ptr<debounce_filter_impl_t>& _filter,
+                                                              client_t _client, std::scoped_lock<std::mutex> const& _lock);
 
     void request_debounce_timeout_cbk(boost::system::error_code const& _error);
 
@@ -226,8 +237,14 @@ private:
     void log_version();
 #ifndef VSOMEIP_DISABLE_SECURITY
     void on_update_security_credentials(std::vector<std::pair<uid_t, gid_t>> const& _credentials);
+
+    // Deserializes and applies a single policy update. Returns true if it was
+    // applied (deserialized, had a valid uid/gid, and passed the allowed check
+    // unless _is_internal).
+    bool apply_security_policy_update(protocol::update_security_policy_data const& _data, bool _is_internal);
 #endif
-    void on_client_assign_ack(const client_t& _client, bool _is_tcp);
+    void on_client_assign_ack(const client_t& _client, session_t _session, bool _is_tcp,
+                              std::vector<protocol::update_security_policy_data> const& _requester_policy_updates);
 
     /**
      * @brief Remove all remote subscriptions.
@@ -238,8 +255,10 @@ private:
      */
     void clear_remote_subscriptions(std::scoped_lock<std::mutex> const& _provider_lock);
 
-    void restart_sender(std::scoped_lock<std::mutex> const& _lock);
-    void debounce_restart_sender_done();
+    /// Creates and starts a sender, unless one is already in place.
+    void create_sender(std::scoped_lock<std::mutex> const& _lock);
+
+    void debounce_create_sender_done();
 
     /// @brief Provider-side cleanup for a failing/closing accepted local server endpoint.
     ///
@@ -262,9 +281,18 @@ private:
     /// @param _requested_services what services were requested by us and offered by client;
     void remove_local_consumer(client_t _client, bool _due_to_error, local_service_table& _requested_services);
 
-    void cleanup_consumer();
-    void clear_provider_endpoints(std::scoped_lock<std::mutex> const& _provider_lock);
     void cleanup_subscriber(std::scoped_lock<std::mutex> const& _provider_lock);
+
+    // Ask every endpoint of the collection to tear itself down through its own cleanup handler, and
+    // return a hook that completes once the last of them is gone. Nothing is dropped behind a
+    // handler's back, so the returned hook is the only way to learn the teardown is done
+    // This functions are currently only called by the reconnect.
+    // If in the future this changes, change its logs accordingly.
+    async::hook reconnect_request_cleanup_consumer();
+    async::hook reconnect_request_cleanup_provider();
+
+    // Continuation of reconnect(), once every endpoint has been torn down.
+    void finish_reconnect();
 
     client_t find_local_client(service_t _service, instance_t _instance) const;
     bool send_event(client_t _client, std::shared_ptr<message> _message, bool _force) override;
@@ -278,10 +306,11 @@ private:
      * @brief insert subscription into events/eventgroups
      *
      * Caller *MUST* hold `provider_mutex_` through not only call, but also during the subscription ack/nack and initial events
+     * @return false if the subscription was not stored (e.g. eventgroup not offered for the event); the caller must nack it.
      */
-    void insert_subscription(service_t _service, instance_t _instance, eventgroup_t _eventgroup, event_t _event,
-                             const std::shared_ptr<debounce_filter_impl_t>& _filter, client_t _client,
-                             std::scoped_lock<std::mutex> const& _lock);
+    [[nodiscard]] bool insert_subscription(service_t _service, instance_t _instance, eventgroup_t _eventgroup, event_t _event,
+                                           const std::shared_ptr<debounce_filter_impl_t>& _filter, client_t _client,
+                                           std::scoped_lock<std::mutex> const& _lock);
 
     std::set<std::tuple<service_t, instance_t, eventgroup_t>> unsubscribe_client(const client_t _client,
                                                                                  std::scoped_lock<std::mutex> const& _provider_lock);
@@ -322,7 +351,7 @@ private:
 
     /// True while a pending provided registration still awaits its major, i.e. must not be put on the
     /// wire yet. Provider-only: a provider never offers ANY_MAJOR, whereas a consumer may request it.
-    static bool awaits_major(protocol::register_event_data const& _registration) { return _registration.service_key_.major_ == ANY_MAJOR; }
+    static bool awaits_major(protocol::register_event_data const& _registration) { return _registration.service_key_.major == ANY_MAJOR; }
 
     /**
      * @brief Moves the consumed-event registrations pending for (_service, _instance) into
@@ -365,6 +394,13 @@ private:
 
     client_t get_client() const;
 
+    /// The client-id of the current registration, taken from the state machine under mutex_.
+    /// Always prefer this over get_client() when stamping an outgoing command: host_->get_client()
+    /// keeps the last assigned id across a deregistration, the state machine resets it to
+    /// VSOMEIP_CLIENT_UNSET, so a command can never carry the id of a superseded connection.
+    /// Must NOT be called with mutex_ held - use state_machine_->client() directly there.
+    client_t get_registered_client() const;
+
     void collect_pending_subscriptions(service_t _service, instance_t _instance, major_version_t _major,
                                        std::vector<subscription_data_t>& _collected_subscriptions, std::scoped_lock<std::mutex> const&);
 
@@ -385,8 +421,8 @@ private:
     std::shared_ptr<local_endpoint> find_or_create_consumer_ep(client_t _client);
     std::shared_ptr<local_endpoint> find_consumer_ep(client_t _client);
 
-    void remove_consumer(client_t _client, bool _due_to_error, std::scoped_lock<std::mutex> const& _consumer_lock);
-
+    // Flush the endpoints, requesting their cleanup if that does not finish within time
+    async::hook flush_sender(std::scoped_lock<std::mutex> const& _lock);
     async::hook flush_consumer();
     async::hook flush_provider();
 
@@ -521,9 +557,14 @@ private:
     // Consumed registrations of a not-yet-requested service. Membership here - not ANY_MAJOR, a legitimate request - marks them unresolved.
     std::vector<protocol::register_event_data> pending_consumed_event_registrations_;
 
+    // Armed by the flushes of stop(), fired once the last endpoint of the collection is gone.
     async::trigger on_sender_stopped_;
-    async::trigger on_consumer_flushed_;
-    async::trigger on_provider_flushed_;
+
+    // The same, for the cleanup requests of reconnect(). Separate triggers, as a stop() may be in
+    // flight while reconnect() is still awaiting its own teardown. The sender needs no counterpart:
+    // its cleanup handler continues the reconnect itself, so nobody awaits it here.
+    async::trigger on_consumer_cleaned_;
+    async::trigger on_provider_cleaned_;
 };
 
 } // namespace vsomeip_v3

@@ -17,6 +17,7 @@
 #include <future>
 #include <iomanip>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <tuple>
 #include <unordered_set>
@@ -33,18 +34,15 @@
 #include "../include/routing_manager_client.hpp"
 #include "../include/routing_client_state_machine.hpp"
 #include "../../configuration/include/configuration.hpp"
-#include "../../endpoints/include/abstract_socket_factory.hpp"
 #include "../../endpoints/include/local_server.hpp"
 #include "../../endpoints/include/local_endpoint.hpp"
 #include "../../message/include/message_impl.hpp"
 #include "../../protocol/include/deserialize.hpp"
 #include "../../protocol/include/command_types.hpp"
-#include "../../protocol/include/serialize.hpp"
 #include "../../protocol/include/logging.hpp"
 #include "../../security/include/policy.hpp"
 #include "../../security/include/policy_manager_impl.hpp"
 #include "../../security/include/security.hpp"
-#include "../../utility/include/bithelper.hpp"
 #include "../../utility/include/is_value.hpp"
 #include "../../utility/include/service_instance_map.hpp"
 #include "../../utility/include/utility.hpp"
@@ -90,7 +88,7 @@ void routing_manager_client::init() {
     ep_mgr_->init(shared_from_this());
     sender_debounce_ = timer::create(io_, std::chrono::milliseconds(100), [this, weak_self = weak_from_this()] {
         if (auto self = weak_self.lock(); self) {
-            debounce_restart_sender_done();
+            debounce_create_sender_done();
         }
         return false;
     });
@@ -134,9 +132,9 @@ void routing_manager_client::start() {
         assert(!on_sender_stopped_);
         on_sender_stopped_ = {};
         // A fresh start discards the deadline of any outage of a previous lifecycle;
-        // restart_sender arms the watchdog for the connect attempt it is about to make.
+        // create_sender arms the watchdog for the connect attempt it is about to make.
         connect_timeout_ = std::chrono::steady_clock::time_point::max();
-        restart_sender(lock);
+        create_sender(lock);
     }
 
     if (status_logger_) {
@@ -184,24 +182,13 @@ async::hook routing_manager_client::stop() {
         ++provider_token_;
     }
 
-    async::hook when_sender_stopped;
+    async::hook when_no_sender;
     {
         std::scoped_lock lock{mutex_};
         state_machine_->target_shutdown();
         // Transition to ST_DEREGISTERED so that a subsequent start() finds a clean state.
-
-        assert(!on_sender_stopped_);
-        on_sender_stopped_ = async::trigger(io_);
-        when_sender_stopped = on_sender_stopped_.get_hook();
         state_machine_->deregistered();
-        if (sender_) {
-            VSOMEIP_INFO_P << "starting to flush the sender";
-            sender_->start_flushing();
-        } else {
-            VSOMEIP_INFO_P << "sender already cleared";
-            on_sender_stopped_.fire();
-            on_sender_stopped_ = {};
-        }
+        when_no_sender = flush_sender(lock);
         auto stop_and_clear = [](auto& receiver) {
             if (receiver) {
                 receiver->stop();
@@ -212,8 +199,6 @@ async::hook routing_manager_client::stop() {
         stop_and_clear(uds_receiver_);
     }
 
-    auto when_provider_eps_flushed = flush_provider();
-
     {
         std::scoped_lock its_lock{consumer_mutex_};
         request_debounce_timer_.cancel();
@@ -222,36 +207,26 @@ async::hook routing_manager_client::stop() {
     if (version_logger_) {
         version_logger_->stop();
     }
-    auto when_no_provider_eps = when_provider_eps_flushed.when_not_within(std::chrono::milliseconds(500), [weak_self = weak_from_this()] {
-        VSOMEIP_WARNING << "rmc::stop: producer endpoints where not flushed within time. Enforcing stop";
+
+    // Unlike the consumer endpoints below, the provider endpoints can be flushed right away, without
+    // waiting for the sender to stop.
+    auto when_no_provider_eps = flush_provider();
+
+    // The consumer endpoints are only flushed once the sender stopped. Because once the sender is stopped no in-flight routing info is used
+    // to create a new consumer endpoint.
+    // When the sender is cleaned up, no new routing info can be received, and the routing info for which there
+    // wasn't a consumer endpoint created was also removed by the flush_sender. As such, no consumer endpoints
+    // can be created after the sender has finished its flush.
+    async::trigger consumers_stopped{io_};
+    auto when_no_consumer_eps = consumers_stopped.get_hook();
+    auto when_sender_done = when_no_sender.then([weak_self = weak_from_this(), consumers_stopped] {
         if (auto self = weak_self.lock(); self) {
-            std::scoped_lock lock{self->provider_mutex_};
-            self->clear_provider_endpoints(lock);
-        }
-    });
-    auto when_consumer_eps_flushed = flush_consumer();
-    auto when_no_consumer_eps = when_consumer_eps_flushed.when_not_within(std::chrono::milliseconds(500), [weak_self = weak_from_this()] {
-        VSOMEIP_WARNING << "rmc::stop: consumer endpoints where not flushed within time. Enforcing stop";
-        if (auto self = weak_self.lock(); self) {
-            self->cleanup_consumer();
-        }
-    });
-    auto when_no_sender = when_sender_stopped.when_not_within(std::chrono::milliseconds(500), [weak_self = weak_from_this(), this] {
-        VSOMEIP_WARNING << "rmc::stop: sender was not flushed within time. Enforcing stop";
-        if (auto self = weak_self.lock(); self) {
-            std::scoped_lock lock{mutex_};
-            if (sender_) {
-                sender_->stop(true);
-                sender_ = nullptr;
-            }
-            // hook is no longer required to be kept around
-            if (on_sender_stopped_) {
-                on_sender_stopped_ = {};
-            }
+            VSOMEIP_INFO << "rmc::stop: sender stopped. Flushing the consumer endpoints";
+            self->flush_consumer().then([consumers_stopped] { consumers_stopped.fire(); });
         }
     });
     auto when_no_eps = async::when_all(when_no_provider_eps, when_no_consumer_eps);
-    auto when_all_stopped = async::when_all(when_no_eps, when_no_sender);
+    auto when_all_stopped = async::when_all(when_no_eps, when_sender_done);
     return when_all_stopped.then([weak_self = weak_from_this()] {
         if (auto self = weak_self.lock(); self) {
             VSOMEIP_INFO << "rmc::stop: All endpoints cleared. Finishing the shutdown";
@@ -271,7 +246,7 @@ bool routing_manager_client::offer_service(client_t _client, service_t _service,
     std::scoped_lock its_lock(provider_mutex_, mutex_);
     if (auto its_info = offered_services_.find(protocol::service_data{.key_ = {_service, _instance, _major}, .minor_version_ = _minor});
         its_info) {
-        if (its_info->key_.major_ != _major || its_info->minor_version_ != _minor) {
+        if (its_info->key_.major != _major || its_info->minor_version_ != _minor) {
             VSOMEIP_ERROR_P << "Service property mismatch (" << hex4(_client) << "): " << *its_info
                             << " passed: " << static_cast<uint32_t>(_major) << ":" << _minor;
             return false;
@@ -296,7 +271,7 @@ bool routing_manager_client::offer_service(client_t _client, service_t _service,
     // otherwise:
     // state might be not be registered, but turn registered just after the check,
     // rushing ahead sending the pending offers that do not contain this offer yet.
-    protocol::service_data offer_data{.key_ = {.service_ = _service, .instance_ = _instance, .major_ = _major}, .minor_version_ = _minor};
+    protocol::service_data offer_data{.key_ = {.service = _service, .instance = _instance, .major = _major}, .minor_version_ = _minor};
     offered_services_.insert(offer_data);
     if (state_machine_->state() == routing_client_state_e::ST_REGISTERED) {
         client_t const its_client = state_machine_->client();
@@ -305,12 +280,12 @@ bool routing_manager_client::offer_service(client_t _client, service_t _service,
         if (!its_resolved_registrations.empty()) {
             its_batch.add(protocol::create_register_events_cmd(its_client, its_resolved_registrations));
             for (auto const& its_registration : its_resolved_registrations) {
-                VSOMEIP_INFO << "REGISTER EVENT(" << hex4(get_client()) << "): ["
-                             << protocol::event_key{its_registration.service_key_, its_registration.event_}
-                             << ":is_provider=" << std::boolalpha << true << "]";
+                VSOMEIP_INFO << "REGISTER EVENT(" << hex4(its_client) << "): ["
+                             << event_key{its_registration.service_key_, its_registration.event_} << ":is_provider=" << std::boolalpha
+                             << true << ":eventgroups={" << hex4_list(its_registration.eventgroups_) << "}]";
             }
         }
-        its_batch.add(protocol::create_offer_service_cmd(get_client(), offer_data));
+        its_batch.add(protocol::create_offer_service_cmd(its_client, offer_data));
         if (!sender_ || !sender_->send(its_batch)) {
             VSOMEIP_ERROR_P << "Failure offering service " << offer_data;
         }
@@ -332,7 +307,7 @@ void routing_manager_client::stop_offer_service(client_t _client, service_t _ser
     // otherwise it might happen that we don't send the stop offer,
     // but have not removed the offer when REGISTERED is entered
 
-    protocol::service_data offer_data{.key_ = {.service_ = _service, .instance_ = _instance, .major_ = _major}, .minor_version_ = _minor};
+    protocol::service_data offer_data{.key_ = {.service = _service, .instance = _instance, .major = _major}, .minor_version_ = _minor};
     offered_services_.remove(offer_data);
 
     // No cleanup of the provided-event registrations here: stopping the offer does not un-offer the
@@ -358,10 +333,20 @@ void routing_manager_client::request_service([[maybe_unused]] client_t _client, 
 
     {
         size_t request_debouncing_time = configuration_->get_request_debounce_time(host_->get_name());
-        protocol::service_data request = {.key_ = {.service_ = _service, .instance_ = _instance, .major_ = _major},
-                                          .minor_version_ = _minor};
+        protocol::service_data request = {.key_ = {.service = _service, .instance = _instance, .major = _major}, .minor_version_ = _minor};
         std::scoped_lock its_lock{consumer_mutex_};
-        if (requests_.contains(request) || requests_to_debounce_.contains(request)) {
+        if (auto const* existing = requests_.find(request); existing) {
+            if (existing->key_.major != _major) {
+                VSOMEIP_ERROR_P << "Dropping request for: " << request.key_ << ", already requested: " << existing->key_
+                                << " and multiple major versions can not be requested";
+            }
+            return;
+        }
+        if (auto const* existing = requests_to_debounce_.find(request); existing) {
+            if (existing->key_.major != _major) {
+                VSOMEIP_ERROR_P << "Dropping request for: " << request.key_ << ", already requested: " << existing->key_
+                                << " and multiple major versions can not be requested";
+            }
             return;
         }
         if (!request_debouncing_time) {
@@ -388,14 +373,20 @@ void routing_manager_client::request_service([[maybe_unused]] client_t _client, 
             }
         }
 
-        // The major is known from here on, so the registrations pending since register_event() can be
-        // resolved and forwarded. Deliberately not tied to the request debouncing above: the version
-        // does not depend on when the request goes out, and the events must reach the routing manager
-        // before any subscription. Order matches send_pending_commands(): requests, then consumed events.
-        if (auto const its_resolved = release_consumed_event_registrations(_service, _instance, _major, its_lock); !its_resolved.empty()) {
-            std::scoped_lock lock{mutex_};
-            if (state_machine_->state() == routing_client_state_e::ST_REGISTERED) {
-                send_event_registrations(get_client(), its_resolved, lock);
+        // A concrete major is known from here on, so the registrations pending since register_event()
+        // can be resolved and forwarded. Deliberately not tied to the request debouncing above: the
+        // version does not depend on when the request goes out, and the events must reach the routing
+        // manager before any subscription. Order matches send_pending_commands(): requests, then
+        // consumed events. A request that names no major resolves nothing here -- an event belongs to
+        // one major's interface, and only the subscription names it -- so those registrations stay
+        // pending until subscribe() supplies a concrete major.
+        if (_major != ANY_MAJOR) {
+            if (auto const its_resolved = release_consumed_event_registrations(_service, _instance, _major, its_lock);
+                !its_resolved.empty()) {
+                std::scoped_lock lock{mutex_};
+                if (state_machine_->state() == routing_client_state_e::ST_REGISTERED) {
+                    send_event_registrations(state_machine_->client(), its_resolved, lock);
+                }
             }
         }
     }
@@ -420,7 +411,7 @@ void routing_manager_client::release_service(client_t _client, service_t _servic
             }
             std::erase_if(its_si->second, [](const auto& kv) { return !kv.second.event_; });
         }
-        protocol::service_data request{.key_ = {.service_ = _service, .instance_ = _instance, .major_ = ANY_MAJOR},
+        protocol::service_data request{.key_ = {.service = _service, .instance = _instance, .major = ANY_MAJOR},
                                        .minor_version_ = ANY_MINOR};
         requests_to_debounce_.remove(request);
         already_requested = requests_.remove(request);
@@ -431,19 +422,14 @@ void routing_manager_client::release_service(client_t _client, service_t _servic
         // entry while that request is still active would make the next stop-offer look like a
         // no-op (available_services_.remove() returning false), silently dropping the AS_UNAVAILABLE
         // notification for that other, still-interested requester.
-        protocol::service_data const wildcard_request{.key_ = {.service_ = _service, .instance_ = ANY_INSTANCE, .major_ = ANY_MAJOR},
+        protocol::service_data const wildcard_request{.key_ = {.service = _service, .instance = ANY_INSTANCE, .major = ANY_MAJOR},
                                                       .minor_version_ = ANY_MINOR};
         const bool other_local_interest =
                 _instance != ANY_INSTANCE && (requests_.contains(wildcard_request) || requests_to_debounce_.contains(wildcard_request));
 
-        // Reset client-side availability tracking so a subsequent request_service() + RIE_ADD
-        // fires ON_AVAILABLE again. Without this, available_services_.add() returns false
-        // (already present) and the callback is silently suppressed as a duplicate.
+        // Dropped without notifying, so the next request_service() + RIE_ADD is a real transition again.
         if (!other_local_interest) {
-            if (const auto its_entry = available_services_.find_entry(_service, _instance, ANY_MAJOR)) {
-                available_services_.remove(_service, _instance, ANY_MAJOR);
-                host_->reset_availability_state(_service, _instance, its_entry->major, its_entry->minor);
-            }
+            available_services_.remove(_service, _instance, ANY_MAJOR);
         }
     }
     std::scoped_lock inner_lock(mutex_);
@@ -451,7 +437,7 @@ void routing_manager_client::release_service(client_t _client, service_t _servic
         client_t const its_client = state_machine_->client();
         if (sender_) {
             if (!sender_->send(protocol::create_release_service_cmd(its_client,
-                                                                    {.service_ = _service, .instance_ = _instance, .major_ = its_major}))) {
+                                                                    {.service = _service, .instance = _instance, .major = its_major}))) {
                 VSOMEIP_ERROR_P << "Failed to send RELEASE_SERVICE for client 0x" << hex4(_client) << " and service [" << hex4(_service)
                                 << "." << hex4(_instance) << "]";
             }
@@ -468,7 +454,7 @@ void routing_manager_client::register_event(client_t _client, service_t _service
 
     bool is_cyclic(_cycle != std::chrono::milliseconds::zero());
 
-    protocol::register_event_data reg_event_data{.service_key_ = {.service_ = _service, .instance_ = _instance, .major_ = ANY_MAJOR},
+    protocol::register_event_data reg_event_data{.service_key_ = {.service = _service, .instance = _instance, .major = ANY_MAJOR},
                                                  .event_ = _notifier,
                                                  .event_type_ = _type,
                                                  .is_provided_ = _is_provided,
@@ -482,7 +468,7 @@ void routing_manager_client::register_event(client_t _client, service_t _service
     // are the same registration even while their majors differ. Keep the tie in sync when a field is
     // added to register_event_data.
     auto identity = [](protocol::register_event_data const& _d) {
-        return std::tie(_d.service_key_.service_, _d.service_key_.instance_, _d.event_, _d.event_type_, _d.is_provided_, _d.reliability_,
+        return std::tie(_d.service_key_.service, _d.service_key_.instance, _d.event_, _d.event_type_, _d.is_provided_, _d.reliability_,
                         _d.is_cyclic_, _d.eventgroups_);
     };
     auto is_new = [&reg_event_data, &identity](std::vector<protocol::register_event_data> const& _regs) {
@@ -494,7 +480,7 @@ void routing_manager_client::register_event(client_t _client, service_t _service
         std::scoped_lock its_lock{provider_mutex_};
         // Expected order is events before the offer, which leaves ANY_MAJOR; only the late case
         // flagged below resolves here and can go out right away.
-        reg_event_data.service_key_.major_ = find_offered_major(_service, _instance, its_lock);
+        reg_event_data.service_key_.major = find_offered_major(_service, _instance, its_lock);
         is_pending = awaits_major(reg_event_data);
         new_registration = is_new(provided_event_registrations_);
         // Flag only the genuine late case - the offer is already on the wire. A re-registration
@@ -512,9 +498,16 @@ void routing_manager_client::register_event(client_t _client, service_t _service
     } else {
         std::scoped_lock its_lock{consumer_mutex_};
         // Expected order is request before events, which already knows the major; otherwise the
-        // registration is pending until request_service() supplies it.
-        reg_event_data.service_key_.major_ = find_requested_major(_service, _instance, its_lock);
-        is_pending = !is_requested(_service, _instance, its_lock);
+        // registration is pending until request_service() supplies it. A request made with ANY_MAJOR
+        // supplies nothing usable -- an event belongs to one major's interface -- so the major is
+        // taken from the subscription, which is where the application does name one. Registering
+        // before subscribing is the expected order, so this resolves only when the event is
+        // registered late; otherwise the registration stays pending until subscribe() releases it.
+        reg_event_data.service_key_.major = find_requested_major(_service, _instance, its_lock);
+        if (awaits_major(reg_event_data)) {
+            reg_event_data.service_key_.major = find_subscribed_major(_service, _instance, its_lock);
+        }
+        is_pending = !is_requested(_service, _instance, its_lock) || awaits_major(reg_event_data);
         new_registration = is_new(consumed_event_registrations_) && is_new(pending_consumed_event_registrations_);
         // Only subscribing first is an ordering mistake; registering after request_service() is the
         // expected consumer order (the opposite of the offer path) and is not flagged.
@@ -523,7 +516,7 @@ void routing_manager_client::register_event(client_t _client, service_t _service
                            [this, _service, _instance, _notifier, &its_lock](eventgroup_t _eventgroup) {
                                return is_subscribed(_service, _instance, _eventgroup, _notifier, its_lock);
                            })) {
-            VSOMEIP_ERROR_P << "Event [" << hex4(_service) << "." << hex4(_instance) << "." << hex4(_notifier)
+            VSOMEIP_ERROR_P << "Event [" << event_key{reg_event_data.service_key_, _notifier}
                             << "] registered after subscribing to its eventgroup; register events before subscribing.";
         }
         if (new_registration) {
@@ -540,12 +533,12 @@ void routing_manager_client::register_event(client_t _client, service_t _service
         client_t const its_client = state_machine_->client();
         if (send_event_registrations(its_client, std::span{&reg_event_data, 1}, lock)) {
             if (_is_provided) {
-                VSOMEIP_INFO << "REGISTER EVENT(" << hex4(its_client) << "): ["
-                             << protocol::event_key{reg_event_data.service_key_, _notifier} << ":is_provider=" << std::boolalpha
-                             << _is_provided << "]";
+                VSOMEIP_INFO << "REGISTER EVENT(" << hex4(its_client) << "): [" << event_key{reg_event_data.service_key_, _notifier}
+                             << ":is_provider=" << std::boolalpha << _is_provided << ":eventgroups={"
+                             << hex4_list(reg_event_data.eventgroups_) << "}]";
             }
         } else {
-            VSOMEIP_ERROR_P << "Failed to send the event registration [" << protocol::event_key{reg_event_data.service_key_, _notifier}
+            VSOMEIP_ERROR_P << "Failed to send the event registration [" << event_key{reg_event_data.service_key_, _notifier}
                             << ":is_provider=" << std::boolalpha << _is_provided << "]";
         }
     }
@@ -562,13 +555,18 @@ void routing_manager_client::unregister_event(client_t _client, service_t _servi
     // 2. Try to send the unregister command
     // Otherwise we might not send the command, but request it when entering REGISTERED
     {
+        // Returns the major the erased registration was registered with, so UNREGISTER_EVENT names
+        // the same one as its REGISTER_EVENT: a consumer request may have named no major at all.
         auto erase_from = [&](std::vector<protocol::register_event_data>& _regs) {
             auto its_reg = std::find_if(_regs.begin(), _regs.end(), [&](protocol::register_event_data const& _reg) {
-                return _reg.service_key_.service_ == _service && _reg.service_key_.instance_ == _instance && _reg.event_ == _notifier;
+                return _reg.service_key_.service == _service && _reg.service_key_.instance == _instance && _reg.event_ == _notifier;
             });
+            std::optional<major_version_t> its_major_found;
             if (its_reg != _regs.end()) {
+                its_major_found = its_reg->service_key_.major;
                 _regs.erase(its_reg);
             }
+            return its_major_found;
         };
         if (_is_provided) {
             std::scoped_lock its_lock(provider_mutex_);
@@ -576,17 +574,17 @@ void routing_manager_client::unregister_event(client_t _client, service_t _servi
             erase_from(provided_event_registrations_);
         } else {
             std::scoped_lock its_lock(consumer_mutex_);
-            its_major = find_requested_major(_service, _instance, its_lock);
-            erase_from(consumed_event_registrations_);
+            auto const its_registered_major = erase_from(consumed_event_registrations_);
             erase_from(pending_consumed_event_registrations_);
+            its_major = its_registered_major.value_or(find_requested_major(_service, _instance, its_lock));
         }
     }
     if (std::scoped_lock lock{mutex_}; state_machine_->state() == routing_client_state_e::ST_REGISTERED) {
         client_t const its_client = state_machine_->client();
         if (sender_) {
-            protocol::service_key const its_key{.service_ = _service, .instance_ = _instance, .major_ = its_major};
+            protocol::service_key const its_key{.service = _service, .instance = _instance, .major = its_major};
             if (!sender_->send(protocol::create_unregister_event_cmd(its_client, its_key, _notifier, _is_provided))) {
-                VSOMEIP_ERROR_P << "Failed to send UNREGISTER_EVENT for event [" << protocol::event_key{its_key, _notifier}
+                VSOMEIP_ERROR_P << "Failed to send UNREGISTER_EVENT for event [" << event_key{its_key, _notifier}
                                 << ":is_provider=" << std::boolalpha << _is_provided << "]";
             }
         } else {
@@ -601,13 +599,15 @@ void routing_manager_client::subscribe(client_t _client, service_t _service, ins
     (void)_client;
 
     bool send{false};
+    client_t its_client{VSOMEIP_CLIENT_UNSET};
     {
         std::scoped_lock its_lock{consumer_mutex_};
         auto& its_consumed_event = consumed_events_[{_service, _instance}][_event];
         // A concrete event must be registered (register_event) before subscribe(); a null event_ here is a usage error.
         if (_event != ANY_EVENT && !its_consumed_event.event_) {
-            VSOMEIP_ERROR_P << "(" << hex4(get_client()) << "): [" << hex4(_service) << "." << hex4(_instance) << "." << hex4(_eventgroup)
-                            << ":" << hex4(_event) << "] subscribe called before register_event ~> the event is not registered yet.";
+            VSOMEIP_ERROR_P << "(" << hex4(get_client()) << "): [" << versioned_service_instance_t{_service, _instance, _major} << ":"
+                            << hex4(_eventgroup) << ":" << hex4(_event)
+                            << "] subscribe called before register_event ~> the event is not registered yet.";
         }
         auto& its_subscriptions = its_consumed_event.subscriptions_;
         auto found_eg = its_subscriptions.find(_eventgroup);
@@ -625,6 +625,25 @@ void routing_manager_client::subscribe(client_t _client, service_t _service, ins
         subscription_data_t subscription = {service_instance_t{_service, _instance}, _eventgroup, _major, _event, _filter};
         pending_subscriptions_.insert(subscription);
 
+        // The subscription names the major the events of (_service, _instance) belong to, so this is
+        // where registrations held back by a request that named none resolve. Sent here, before the
+        // SUBSCRIBE below, and re-sent from consumed_event_registrations_ when not registered yet.
+        if (_major != ANY_MAJOR) {
+            if (auto const its_resolved = release_consumed_event_registrations(_service, _instance, _major, its_lock);
+                !its_resolved.empty()) {
+                std::scoped_lock inner_lock{mutex_};
+                if (state_machine_->state() == routing_client_state_e::ST_REGISTERED) {
+                    send_event_registrations(state_machine_->client(), its_resolved, inner_lock);
+                }
+            }
+        } else if (find_requested_major(_service, _instance, its_lock) == ANY_MAJOR) {
+            // Neither the request nor the subscription names a major, so the events of this
+            // eventgroup cannot be bound to an interface version and stay unregistered.
+            VSOMEIP_ERROR_P << "(" << hex4(get_client()) << "): [" << hex4(_service) << "." << hex4(_instance) << "." << hex4(_eventgroup)
+                            << "] subscribed with ANY_MAJOR after requesting with ANY_MAJOR ~> the major of its "
+                            << "events is not deducible; subscribe with the major they belong to.";
+        }
+
         // Check/update subscription state
         if (found_eg != its_subscriptions.end()) {
             if (found_eg->second.state_ == subscription_state_e::SUBSCRIPTION_ACKNOWLEDGED) {
@@ -635,6 +654,7 @@ void routing_manager_client::subscribe(client_t _client, service_t _service, ins
                 found_eg->second.state_ = subscription_state_e::IS_SUBSCRIBING;
                 if (std::scoped_lock inner_lock{mutex_}; state_machine_->state() == routing_client_state_e::ST_REGISTERED
                     && available_services_.is_available(_service, _instance, _major)) {
+                    its_client = state_machine_->client();
                     send = true;
                 }
             }
@@ -643,13 +663,14 @@ void routing_manager_client::subscribe(client_t _client, service_t _service, ins
             its_subscriptions[_eventgroup].state_ = subscription_state_e::IS_SUBSCRIBING;
             if (std::scoped_lock inner_lock{mutex_}; state_machine_->state() == routing_client_state_e::ST_REGISTERED
                 && available_services_.is_available(_service, _instance, _major)) {
+                its_client = state_machine_->client();
                 send = true;
             }
         }
     }
 
     if (send) {
-        send_subscribe(get_client(), _service, _instance, _eventgroup, _major, _event, _filter);
+        send_subscribe(its_client, _service, _instance, _eventgroup, _major, _event, _filter);
     }
 }
 
@@ -677,7 +698,7 @@ void routing_manager_client::send_subscribe(client_t _client, service_t _service
 
     auto const cmd = protocol::create_subscribe_cmd(
             _client, _filter,
-            protocol::subscribe_data{.service_key_{.service_ = _service, .instance_ = _instance, .major_ = _major},
+            protocol::subscribe_data{.service_key_{.service = _service, .instance = _instance, .major = _major},
                                      .eventgroup_ = _eventgroup,
                                      .event_ = _event,
                                      .pending_id_ = PENDING_SUBSCRIPTION_ID});
@@ -711,10 +732,10 @@ void routing_manager_client::send_subscribe_nack(client_t _subscriber, service_t
                                                  std::scoped_lock<std::mutex> const& _provider_lock) {
 
     auto cmd = protocol::create_subscribe_nack_cmd(
-            get_client(),
-            protocol::subscribe_answer_data{.service_key_ = {.service_ = _service,
-                                                             .instance_ = _instance,
-                                                             .major_ = find_offered_major(_service, _instance, _provider_lock)},
+            get_registered_client(),
+            protocol::subscribe_answer_data{.service_key_ = {.service = _service,
+                                                             .instance = _instance,
+                                                             .major = find_offered_major(_service, _instance, _provider_lock)},
                                             .eventgroup_ = _eventgroup,
                                             .subscriber_ = _subscriber,
                                             .event_ = _event,
@@ -750,10 +771,10 @@ void routing_manager_client::send_subscribe_ack(client_t _subscriber, service_t 
                                                 std::scoped_lock<std::mutex> const& _provider_lock) {
 
     auto cmd = protocol::create_subscribe_ack_cmd(
-            get_client(),
-            protocol::subscribe_answer_data{.service_key_ = {.service_ = _service,
-                                                             .instance_ = _instance,
-                                                             .major_ = find_offered_major(_service, _instance, _provider_lock)},
+            get_registered_client(),
+            protocol::subscribe_answer_data{.service_key_ = {.service = _service,
+                                                             .instance = _instance,
+                                                             .major = find_offered_major(_service, _instance, _provider_lock)},
                                             .eventgroup_ = _eventgroup,
                                             .subscriber_ = _subscriber,
                                             .event_ = _event,
@@ -826,7 +847,7 @@ void routing_manager_client::unsubscribe(client_t _client, service_t _service, i
 
             auto cmd = protocol::create_unsubscribe_cmd(
                     its_client,
-                    protocol::subscribe_data{.service_key_ = {.service_ = _service, .instance_ = _instance, .major_ = its_major},
+                    protocol::subscribe_data{.service_key_ = {.service = _service, .instance = _instance, .major = its_major},
 
                                              .eventgroup_ = _eventgroup,
                                              .event_ = _event,
@@ -855,634 +876,611 @@ void routing_manager_client::unsubscribe(client_t _client, service_t _service, i
 
 void routing_manager_client::on_message(const byte_t* _data, length_t _size, const local_client_data& _peer_data) {
     protocol::command_header its_header{};
-    if (uint32_t parsed_hdr_bytes = protocol::deserialize(its_header, _data, _size); parsed_hdr_bytes) {
-        protocol::id_e its_id = its_header.id_;
-        client_t const its_client = its_header.client_;
+    uint32_t parsed_hdr_bytes = protocol::deserialize(its_header, _data, _size);
+    if (parsed_hdr_bytes == 0) {
+        VSOMEIP_ERROR_P << "Failed to deserialize command header, memory: " << utility::dump(_data, _size);
+        return;
+    }
 
-        bool is_from_routing = (_peer_data.id_ == VSOMEIP_ROUTING_CLIENT);
+    protocol::id_e its_id = its_header.id_;
+    client_t const its_client = its_header.client_;
 
-        if (!is_from_routing && _peer_data.id_ != its_client) {
-            VSOMEIP_ERROR_P << "Client 0x" << hex4(get_client()) << " received a message with command " << its_id << " from "
-                            << hex4(its_client) << " which doesn't match the bound client " << hex4(_peer_data.id_) << " ~> skip message!";
-            return;
-        }
+    bool is_from_routing = (_peer_data.id_ == VSOMEIP_ROUTING_CLIENT);
+    if (!is_from_routing && _peer_data.id_ != its_client) {
+        VSOMEIP_ERROR_P << "Client 0x" << hex4(get_client()) << " received a message with command " << its_id << " from "
+                        << hex4(its_client) << " which doesn't match the bound client " << hex4(_peer_data.id_) << " ~> skip message!";
+        return;
+    }
 
-#ifndef VSOMEIP_DISABLE_SECURITY
-        bool is_internal_policy_update = false;
-#endif
-        switch (its_id) {
-        case protocol::id_e::SEND_ID: {
-            if (std::shared_ptr<message_impl> its_message;
-                protocol::deserialize(its_message, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
-                its_message->set_sec_client(_peer_data.sec_client_);
-                its_message->set_env(_peer_data.env_);
+    // commands expected from any client (routing or not)
+    switch (its_id) {
+    case protocol::id_e::SEND_ID: {
+        if (std::shared_ptr<message_impl> its_message;
+            protocol::deserialize(its_message, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
+            its_message->set_sec_client(_peer_data.sec_client_);
+            its_message->set_env(_peer_data.env_);
 
-                bool has_active_subscription{true};
+            bool has_active_subscription{true};
 
-                if (!is_from_routing) {
-                    if (utility::is_request(its_message->get_message_type())) {
-                        // NOTE: its_header.client_ and message::get_client are different fields, the extra check is needed
-                        if (its_message->get_client() != _peer_data.id_) {
-                            VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(get_client()) << " received a request from client 0x"
-                                          << hex4(its_message->get_client()) << " to service/instance/method "
-                                          << hex4(its_message->get_service()) << "/" << hex4(its_message->get_instance()) << "/"
-                                          << hex4(its_message->get_method()) << " which doesn't match the bound client 0x"
-                                          << hex4(_peer_data.id_) << " ~> skip message!";
-                            return;
-                        }
-
-                        if (VSOMEIP_SEC_OK
-                            != get_security()->is_client_allowed_to_access_member(&_peer_data.sec_client_, its_message->get_service(),
-                                                                                  its_message->get_instance(), its_message->get_method())) {
-                            VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(its_message->get_client())
-                                          << " : routing_manager_client::on_message: " << hex4(its_message->get_client())
-                                          << " isn't allowed to send a request to service/instance/method "
-                                          << hex4(its_message->get_service()) << "/" << hex4(its_message->get_instance()) << "/"
-                                          << hex4(its_message->get_method()) << " ~> Skip message!";
-                            return;
-                        }
-                    } else { // Notification or Response
-                        // TODO for external security ports are checked.
-                        // Notification and responses were originally send out by the "sender".
-                        // With the refactoring towards client-server we have to temporarily "lie"
-                        // to security about the port we received the message from...
-                        auto sec_client = _peer_data.sec_client_;
-
-                        // If port is VSOMEIP_SEC_PORT_UNUSED (0) the connection is over UDS.
-                        // Subtracting 1 from 0 would wrap around to VSOMEIP_SEC_PORT_UNSET
-                        // (0xFFFF) which is not a valid registered port
-                        if (ntohs(_peer_data.sec_client_.port) != VSOMEIP_SEC_PORT_UNUSED) {
-                            sec_client.port = htons(ntohs(_peer_data.sec_client_.port) - 1);
-                        }
-
-                        // Verifies security offer rule for messages (notifications and
-                        // responses).
-                        if (bool is_offer_access_ok = (VSOMEIP_SEC_OK
-                                                       == get_security()->is_client_allowed_to_offer(
-                                                               &sec_client, its_message->get_service(), its_message->get_instance()));
-                            !is_offer_access_ok) {
-                            VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(get_client())
-                                          << " : routing_manager_client::on_message: received a "
-                                          << (utility::is_notification(its_message->get_message_type()) ? "notification" : "response")
-                                          << " from client 0x" << hex4(_peer_data.id_) << " which does not offer service/instance/method "
-                                          << hex4(its_message->get_service()) << "/" << hex4(its_message->get_instance()) << "/"
-                                          << hex4(its_message->get_method()) << " ~> Skip message!";
-                            return;
-                        }
-
-                        const bool is_notification = utility::is_notification(its_message->get_message_type());
-
-                        if (is_notification) {
-                            auto const my_sec_client = get_sec_client();
-                            const bool is_access_member_ok = (VSOMEIP_SEC_OK
-                                                              == get_security()->is_client_allowed_to_access_member(
-                                                                      &my_sec_client, its_message->get_service(),
-                                                                      its_message->get_instance(), its_message->get_method()));
-
-                            if (!is_access_member_ok) {
-                                VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(its_message->get_client())
-                                              << " : routing_manager_client::on_message: " << hex4(get_client())
-                                              << " : routing_manager_client::on_message: isn't allowed to receive a "
-                                              << " notification from service/instance/method " << hex4(its_message->get_service()) << "/"
-                                              << hex4(its_message->get_instance()) << "/" << hex4(its_message->get_method())
-                                              << " respectively from client 0x" << hex4(_peer_data.id_) << " ~> Skip message!";
-                                return;
-                            }
-                            has_active_subscription = cache_event_payload(its_message);
-                        }
-                    }
-                } else {
-                    if (!configuration_->is_remote_access_allowed()) {
-                        // if the message is from routing manager, check if
-                        // policy allows remote requests.
-                        VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(get_client())
-                                      << " : routing_manager_client::on_message: Security: Remote clients via routing manager with "
-                                      << "client ID 0x" << hex4(its_client)
-                                      << " are not allowed to communicate with service/instance/method " << hex4(its_message->get_service())
-                                      << "/" << hex4(its_message->get_instance()) << "/" << hex4(its_message->get_method())
-                                      << " respectively with client 0x" << hex4(get_client()) << " ~> Skip message!";
+            if (!is_from_routing) {
+                if (utility::is_request(its_message->get_message_type())) {
+                    // NOTE: its_header.client_ and message::get_client are different fields, the extra check is needed
+                    if (its_message->get_client() != _peer_data.id_) {
+                        VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(get_client()) << " received a request from client 0x"
+                                      << hex4(its_message->get_client()) << " to service/instance/method "
+                                      << hex4(its_message->get_service()) << "/" << hex4(its_message->get_instance()) << "/"
+                                      << hex4(its_message->get_method()) << " which doesn't match the bound client 0x"
+                                      << hex4(_peer_data.id_) << " ~> skip message!";
                         return;
-                    } else if (utility::is_notification(its_message->get_message_type())) {
-                        // As subscription is sent on eventgroup level, incoming remote event
-                        // ID's need to be checked as well if remote clients are allowed and the
-                        // local policy only allows specific events in the eventgroup to be
-                        // received.
+                    }
 
-                        if (auto const my_sec_client = get_sec_client(); VSOMEIP_SEC_OK
-                            != get_security()->is_client_allowed_to_access_member(&my_sec_client, its_message->get_service(),
-                                                                                  its_message->get_instance(), its_message->get_method())) {
-                            VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(get_client())
-                                          << " : routing_manager_client::on_message: "
-                                          << " isn't allowed to receive a notification from service/instance/event "
-                                          << hex4(its_message->get_service()) << "/" << hex4(its_message->get_instance()) << "/"
-                                          << hex4(its_message->get_method()) << " ~> Skip message!";
+                    if (VSOMEIP_SEC_OK
+                        != get_security()->is_client_allowed_to_access_member(&_peer_data.sec_client_, its_message->get_service(),
+                                                                              its_message->get_instance(), its_message->get_method())) {
+                        VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(its_message->get_client())
+                                      << " : routing_manager_client::on_message: " << hex4(its_message->get_client())
+                                      << " isn't allowed to send a request to service/instance/method " << hex4(its_message->get_service())
+                                      << "/" << hex4(its_message->get_instance()) << "/" << hex4(its_message->get_method())
+                                      << " ~> Skip message!";
+                        return;
+                    }
+                } else { // Notification or Response
+                    // TODO for external security ports are checked.
+                    // Notification and responses were originally send out by the "sender".
+                    // With the refactoring towards client-server we have to temporarily "lie"
+                    // to security about the port we received the message from...
+                    auto sec_client = _peer_data.sec_client_;
+
+                    // If port is VSOMEIP_SEC_PORT_UNUSED (0) the connection is over UDS.
+                    // Subtracting 1 from 0 would wrap around to VSOMEIP_SEC_PORT_UNSET
+                    // (0xFFFF) which is not a valid registered port
+                    if (ntohs(_peer_data.sec_client_.port) != VSOMEIP_SEC_PORT_UNUSED) {
+                        sec_client.port = htons(ntohs(_peer_data.sec_client_.port) - 1);
+                    }
+
+                    // Verifies security offer rule for messages (notifications and
+                    // responses).
+                    if (bool is_offer_access_ok = (VSOMEIP_SEC_OK
+                                                   == get_security()->is_client_allowed_to_offer(&sec_client, its_message->get_service(),
+                                                                                                 its_message->get_instance()));
+                        !is_offer_access_ok) {
+                        VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(get_client())
+                                      << " : routing_manager_client::on_message: received a "
+                                      << (utility::is_notification(its_message->get_message_type()) ? "notification" : "response")
+                                      << " from client 0x" << hex4(_peer_data.id_) << " which does not offer service/instance/method "
+                                      << hex4(its_message->get_service()) << "/" << hex4(its_message->get_instance()) << "/"
+                                      << hex4(its_message->get_method()) << " ~> Skip message!";
+                        return;
+                    }
+
+                    const bool is_notification = utility::is_notification(its_message->get_message_type());
+
+                    if (is_notification) {
+                        auto const my_sec_client = get_sec_client();
+                        const bool is_access_member_ok = (VSOMEIP_SEC_OK
+                                                          == get_security()->is_client_allowed_to_access_member(
+                                                                  &my_sec_client, its_message->get_service(), its_message->get_instance(),
+                                                                  its_message->get_method()));
+
+                        if (!is_access_member_ok) {
+                            VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(its_message->get_client())
+                                          << " : routing_manager_client::on_message: " << hex4(get_client())
+                                          << " : routing_manager_client::on_message: isn't allowed to receive a "
+                                          << " notification from service/instance/method " << hex4(its_message->get_service()) << "/"
+                                          << hex4(its_message->get_instance()) << "/" << hex4(its_message->get_method())
+                                          << " respectively from client 0x" << hex4(_peer_data.id_) << " ~> Skip message!";
                             return;
                         }
                         has_active_subscription = cache_event_payload(its_message);
                     }
                 }
+            } else {
+                if (!configuration_->is_remote_access_allowed()) {
+                    // if the message is from routing manager, check if
+                    // policy allows remote requests.
+                    VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(get_client())
+                                  << " : routing_manager_client::on_message: Security: Remote clients via routing manager with "
+                                  << "client ID 0x" << hex4(its_client) << " are not allowed to communicate with service/instance/method "
+                                  << hex4(its_message->get_service()) << "/" << hex4(its_message->get_instance()) << "/"
+                                  << hex4(its_message->get_method()) << " respectively with client 0x" << hex4(get_client())
+                                  << " ~> Skip message!";
+                    return;
+                } else if (utility::is_notification(its_message->get_message_type())) {
+                    // As subscription is sent on eventgroup level, incoming remote event
+                    // ID's need to be checked as well if remote clients are allowed and the
+                    // local policy only allows specific events in the eventgroup to be
+                    // received.
 
-                if (client_side_logging_
-                    && (client_side_logging_filter_.empty()
-                        || (1 == client_side_logging_filter_.count(std::make_tuple(its_message->get_service(), ANY_INSTANCE)))
-                        || (1
-                            == client_side_logging_filter_.count(
-                                    std::make_tuple(its_message->get_service(), its_message->get_instance()))))) {
-                    trace::header its_header;
-                    if (its_header.prepare(nullptr, false, its_message->get_instance(), trace::protocol_e::unknown)) {
-                        uint32_t offset = parsed_hdr_bytes + protocol::ipc_message_header::wire_size_;
-                        if (offset < _size) {
-                            tc_->trace(its_header.data_, VSOMEIP_TRACE_HEADER_SIZE, _data + offset, _size - offset);
-                        }
+                    if (auto const my_sec_client = get_sec_client(); VSOMEIP_SEC_OK
+                        != get_security()->is_client_allowed_to_access_member(&my_sec_client, its_message->get_service(),
+                                                                              its_message->get_instance(), its_message->get_method())) {
+                        VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(get_client()) << " : routing_manager_client::on_message: "
+                                      << " isn't allowed to receive a notification from service/instance/event "
+                                      << hex4(its_message->get_service()) << "/" << hex4(its_message->get_instance()) << "/"
+                                      << hex4(its_message->get_method()) << " ~> Skip message!";
+                        return;
+                    }
+                    has_active_subscription = cache_event_payload(its_message);
+                }
+            }
+
+            if (client_side_logging_
+                && (client_side_logging_filter_.empty()
+                    || (1 == client_side_logging_filter_.count(std::make_tuple(its_message->get_service(), ANY_INSTANCE)))
+                    || (1
+                        == client_side_logging_filter_.count(std::make_tuple(its_message->get_service(), its_message->get_instance()))))) {
+                trace::header its_header;
+                if (its_header.prepare(nullptr, false, its_message->get_instance(), trace::protocol_e::unknown)) {
+                    uint32_t offset = parsed_hdr_bytes + protocol::ipc_message_header::wire_size_;
+                    if (offset < _size) {
+                        tc_->trace(its_header.data_, VSOMEIP_TRACE_HEADER_SIZE, _data + offset, _size - offset);
                     }
                 }
+            }
 
-                if (utility::is_notification(its_message->get_message_type()) && !has_active_subscription) {
-                    VSOMEIP_WARNING_P << "[" << hex4(its_message->get_service()) << "." << hex4(its_message->get_instance()) << "."
-                                      << hex4(its_message->get_method()) << "]: blocked as the subscription is already inactive.";
-                    break;
+            if (utility::is_notification(its_message->get_message_type()) && !has_active_subscription) {
+                // Log the eventgroups the lookup was done against: a mismatch with the subscribed eventgroup explains the drop.
+                std::stringstream its_eventgroups;
+                bool is_placeholder{false};
+                if (auto its_event =
+                            find_consumed_event(its_message->get_service(), its_message->get_instance(), its_message->get_method())) {
+                    is_placeholder = its_event->is_cache_placeholder();
+                    for (const auto eg : its_event->get_eventgroups()) {
+                        its_eventgroups << (its_eventgroups.tellp() > 0 ? "," : "") << hex4(eg);
+                    }
                 }
-
-                host_->on_message(std::move(its_message));
-
-            } else {
-                VSOMEIP_ERROR_P << "Send command deserialization failed: " << utility::dump(_data, _size);
+                VSOMEIP_WARNING_P << "Client 0x" << hex4(get_client()) << " [" << hex4(its_message->get_service()) << "."
+                                  << hex4(its_message->get_instance()) << "." << hex4(its_message->get_method()) << "] from "
+                                  << hex4(_peer_data.id_) << ": notification dropped, no matching subscription (eventgroups={"
+                                  << its_eventgroups.str() << "}, placeholder=" << std::boolalpha << is_placeholder << ")";
+                return;
             }
-            break;
+
+            host_->on_message(std::move(its_message));
+
+        } else {
+            VSOMEIP_ERROR_P << "Send command deserialization failed: " << utility::dump(_data, _size);
         }
+        return;
+    }
+    case protocol::id_e::PING_ID: {
+        VSOMEIP_INFO << "PING(" << hex4(get_client()) << ")";
+        send_pong();
+        return;
+    }
+    case protocol::id_e::SUBSCRIBE_ID: {
+        if (protocol::subscribe_with_filter_data its_data;
+            protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
 
-        case protocol::id_e::ASSIGN_CLIENT_ACK_ID: {
-            if (client_t new_id; protocol::deserialize(new_id, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
-                on_client_assign_ack(new_id, !_peer_data.routing_address_.is_unspecified());
-            } else {
-                VSOMEIP_ERROR_P << "Assign client ack command deserialization failed memory: " << utility::dump(_data, _size);
-            }
-            break;
-        }
+            auto its_service = its_data.data_.service_key_.service;
+            auto its_instance = its_data.data_.service_key_.instance;
+            auto its_eventgroup = its_data.data_.eventgroup_;
+            auto its_major = its_data.data_.service_key_.major;
+            auto its_event = its_data.data_.event_;
+            auto its_pending_id = its_data.data_.pending_id_;
+            auto its_filter = its_data.filter_;
 
-        case protocol::id_e::ROUTING_INFO_ID:
-            if (is_from_routing) {
-                on_routing_info(_data + parsed_hdr_bytes, _size - parsed_hdr_bytes);
-            } else {
-                VSOMEIP_ERROR_P << "Client 0x" << hex4(get_client()) << " received routing_info from client 0x" << hex4(its_client)
-                                << " which is not the router!";
-            }
-            break;
-
-        case protocol::id_e::PING_ID: {
-            VSOMEIP_INFO << "PING(" << hex4(get_client()) << ")";
-            send_pong();
-            break;
-        }
-
-        case protocol::id_e::SUBSCRIBE_ID: {
-            if (protocol::subscribe_with_filter_data its_data;
-                protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
-
-                auto its_service = its_data.data_.service_key_.service_;
-                auto its_instance = its_data.data_.service_key_.instance_;
-                auto its_eventgroup = its_data.data_.eventgroup_;
-                auto its_major = its_data.data_.service_key_.major_;
-                auto its_event = its_data.data_.event_;
-                auto its_pending_id = its_data.data_.pending_id_;
-                auto its_filter = its_data.filter_;
-
-                if (its_pending_id != PENDING_SUBSCRIPTION_ID) {
-                    std::scoped_lock lock{provider_mutex_};
-                    if (auto its_info =
-                                offered_services_.find({.key_ = {its_service, its_instance, its_major}, .minor_version_ = ANY_MINOR});
-                        its_info) {
-                        // Remote subscriber: Notify routing manager initially + count subscribes
-                        auto self = shared_from_this();
-                        host_->on_subscription(
-                                its_service, its_instance, its_eventgroup, its_client, &_peer_data.sec_client_, _peer_data.env_, true,
-                                [this, self, its_client, its_service, its_instance, its_eventgroup, its_event, its_filter, its_pending_id,
-                                 its_major, its_generation = _peer_data.lc_token_](const bool _subscription_accepted) {
-                                    // lock before asking for the token to ensure that an intermediate clean-up is honored
-                                    std::scoped_lock its_lock{provider_mutex_};
-                                    // remote subscriptions have to go through the router. If there is some lc change in the sender, all
-                                    // former subscriptions need to be dropped (the router will re-subscribe)
-                                    if (its_generation != lc_count_) {
-                                        VSOMEIP_INFO << "SUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "."
-                                                     << hex4(its_instance) << "." << hex4(its_eventgroup) << ":" << hex4(its_event)
-                                                     << "] router connection superseded, discarding stale continuation.";
-                                        return;
-                                    }
-                                    uint32_t its_count(0);
-                                    if (_subscription_accepted) {
-                                        insert_subscription(its_service, its_instance, its_eventgroup, its_event, its_filter,
-                                                            VSOMEIP_ROUTING_CLIENT, its_lock);
-                                        // NOTE: order matters, send ACK _after_ inserting the subscription
-                                        send_subscribe_ack(its_client, its_service, its_instance, its_eventgroup, its_event, its_pending_id,
-                                                           its_lock);
-                                        notify_remote_initially(its_service, its_instance, its_eventgroup, its_lock);
-
-                                        its_count = get_remote_subscriber_count(its_service, its_instance, its_eventgroup, true, its_lock);
-                                    } else {
-                                        send_subscribe_nack(its_client, its_service, its_instance, its_eventgroup, its_event,
-                                                            its_pending_id, its_lock);
-                                    }
+            if (its_pending_id != PENDING_SUBSCRIPTION_ID) {
+                std::scoped_lock lock{provider_mutex_};
+                if (auto its_info = offered_services_.find({.key_ = {its_service, its_instance, its_major}, .minor_version_ = ANY_MINOR});
+                    its_info) {
+                    // Remote subscriber: Notify routing manager initially + count subscribes
+                    auto self = shared_from_this();
+                    host_->on_subscription(
+                            its_service, its_instance, its_eventgroup, its_client, &_peer_data.sec_client_, _peer_data.env_, true,
+                            [this, self, its_client, its_service, its_instance, its_eventgroup, its_event, its_filter, its_pending_id,
+                             its_major, its_generation = _peer_data.lc_token_](const bool _subscription_accepted) {
+                                // lock before asking for the token to ensure that an intermediate clean-up is honored
+                                std::scoped_lock its_lock{provider_mutex_};
+                                // remote subscriptions have to go through the router. If there is some lc change in the sender, all
+                                // former subscriptions need to be dropped (the router will re-subscribe)
+                                if (its_generation != lc_count_) {
                                     VSOMEIP_INFO << "SUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "."
-                                                 << hex4(its_instance) << "." << hex4(its_eventgroup) << ":" << hex4(its_event) << ":"
-                                                 << static_cast<uint16_t>(its_major) << "] "
-                                                 << (_subscription_accepted ? "accepted." : "not accepted.")
-                                                 << " id=" << hex4(its_pending_id) << " subscribers=" << its_count;
-                                });
-                    } else {
-                        send_subscribe_nack(its_client, its_service, its_instance, its_eventgroup, its_event, its_pending_id, lock);
-                    }
-                } else { // local subscription
-                    if (!is_from_routing) {
-                        if (its_event == ANY_EVENT) {
-                            if (!is_subscribe_to_any_event_allowed(&_peer_data.sec_client_, its_client, its_service, its_instance,
-                                                                   its_eventgroup, true)) {
-                                VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(its_client)
-                                              << " : routing_manager_client::on_message: isn't allowed to subscribe to"
-                                              << " service/instance/event " << hex4(its_service) << "/" << hex4(its_instance)
-                                              << "/ANY_EVENT which violates the security policy ~> Skip subscribe!";
-                                return;
-                            }
-                        } else {
-                            if (VSOMEIP_SEC_OK
-                                != get_security()->is_client_allowed_to_access_member(&_peer_data.sec_client_, its_service, its_instance,
-                                                                                      its_event)) {
-                                VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(its_client)
-                                              << " : routing_manager_client::on_message: " << " subscribes to service/instance/event "
-                                              << hex4(its_service) << "/" << hex4(its_instance) << "/" << its_event
-                                              << " which violates the security policy ~> Skip subscribe!";
-                                return;
-                            }
+                                                 << hex4(its_instance) << "." << hex4(its_eventgroup) << ":" << hex4(its_event)
+                                                 << "] router connection superseded, discarding stale continuation.";
+                                    return;
+                                }
+                                uint32_t its_count(0);
+                                bool const is_inserted = _subscription_accepted
+                                        && insert_subscription(its_service, its_instance, its_eventgroup, its_event, its_filter,
+                                                               VSOMEIP_ROUTING_CLIENT, its_lock);
+                                if (is_inserted) {
+                                    // NOTE: order matters, send ACK _after_ inserting the subscription
+                                    send_subscribe_ack(its_client, its_service, its_instance, its_eventgroup, its_event, its_pending_id,
+                                                       its_lock);
+                                    notify_remote_initially(its_service, its_instance, its_eventgroup, its_lock);
+
+                                    its_count = get_remote_subscriber_count(its_service, its_instance, its_eventgroup, true, its_lock);
+                                } else {
+                                    send_subscribe_nack(its_client, its_service, its_instance, its_eventgroup, its_event, its_pending_id,
+                                                        its_lock);
+                                }
+                                VSOMEIP_INFO << "SUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "." << hex4(its_instance)
+                                             << "." << hex4(its_eventgroup) << ":" << hex4(its_event) << ":"
+                                             << static_cast<uint16_t>(its_major) << "] " << (is_inserted ? "accepted." : "not accepted.")
+                                             << " id=" << hex4(its_pending_id) << " subscribers=" << its_count;
+                            });
+                } else {
+                    send_subscribe_nack(its_client, its_service, its_instance, its_eventgroup, its_event, its_pending_id, lock);
+                }
+            } else { // local subscription
+                if (!is_from_routing) {
+                    if (its_event == ANY_EVENT) {
+                        if (!is_subscribe_to_any_event_allowed(&_peer_data.sec_client_, its_client, its_service, its_instance,
+                                                               its_eventgroup, true)) {
+                            VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(its_client)
+                                          << " : routing_manager_client::on_message: isn't allowed to subscribe to"
+                                          << " service/instance/event " << hex4(its_service) << "/" << hex4(its_instance)
+                                          << "/ANY_EVENT which violates the security policy ~> Skip subscribe!";
+                            return;
                         }
                     } else {
-                        if (!configuration_->is_remote_access_allowed()) {
+                        if (VSOMEIP_SEC_OK
+                            != get_security()->is_client_allowed_to_access_member(&_peer_data.sec_client_, its_service, its_instance,
+                                                                                  its_event)) {
                             VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(its_client)
-                                          << " : routing_manager_client::on_message: " << hex4(its_client)
-                                          << "Routing manager with client ID 0x" << hex4(its_client)
-                                          << " isn't allowed to subscribe to service/instance/event " << hex4(its_service) << "/"
-                                          << hex4(its_instance) << "/" << its_event << " respectively to client 0x" << hex4(get_client())
-                                          << " ~> Skip Subscribe!";
+                                          << " : routing_manager_client::on_message: " << " subscribes to service/instance/event "
+                                          << hex4(its_service) << "/" << hex4(its_instance) << "/" << its_event
+                                          << " which violates the security policy ~> Skip subscribe!";
                             return;
                         }
                     }
+                } else {
+                    if (!configuration_->is_remote_access_allowed()) {
+                        VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(its_client)
+                                      << " : routing_manager_client::on_message: " << hex4(its_client)
+                                      << "Routing manager with client ID 0x" << hex4(its_client)
+                                      << " isn't allowed to subscribe to service/instance/event " << hex4(its_service) << "/"
+                                      << hex4(its_instance) << "/" << its_event << " respectively to client 0x" << hex4(get_client())
+                                      << " ~> Skip Subscribe!";
+                        return;
+                    }
+                }
 
-                    std::scoped_lock lock{provider_mutex_};
-                    auto self = shared_from_this();
-                    if (auto its_info =
-                                offered_services_.find({.key_ = {its_service, its_instance, its_major}, .minor_version_ = ANY_MINOR});
-                        its_info) {
-                        host_->on_subscription(
-                                its_service, its_instance, its_eventgroup, its_client, &_peer_data.sec_client_, _peer_data.env_, true,
-                                [this, self, its_client, its_filter, its_pending_id, its_service, its_instance, its_eventgroup, its_event,
-                                 its_major, its_generation = _peer_data.lc_token_](const bool _subscription_accepted) {
-                                    // lock before asking for the token to ensure that an intermediate clean-up is honored
-                                    std::scoped_lock its_lock{provider_mutex_};
-                                    // a peer subscription needs to be bound to the peers connection -> use the corresponding token for
-                                    // this client id
-                                    if (its_generation != provider_token(its_client, its_lock)) {
-                                        VSOMEIP_INFO << "SUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "."
-                                                     << hex4(its_instance) << "." << hex4(its_eventgroup) << ":" << hex4(its_event)
-                                                     << "] client connection superseded, discarding stale continuation.";
-                                        return;
-                                    }
-                                    if (!_subscription_accepted) {
-                                        send_subscribe_nack(its_client, its_service, its_instance, its_eventgroup, its_event,
-                                                            PENDING_SUBSCRIPTION_ID, its_lock);
-                                    } else {
-
-                                        insert_subscription(its_service, its_instance, its_eventgroup, its_event, its_filter, its_client,
-                                                            its_lock);
-                                        // NOTE: order matters, send ACK _after_ inserting
-                                        // the subscription
-                                        send_subscribe_ack(its_client, its_service, its_instance, its_eventgroup, its_event,
-                                                           PENDING_SUBSCRIPTION_ID, its_lock);
-                                        notify_one_current_value(its_client, its_service, its_instance, its_eventgroup, its_event,
-                                                                 its_lock);
-                                    }
-
+                std::scoped_lock lock{provider_mutex_};
+                auto self = shared_from_this();
+                if (auto its_provided = its_event != ANY_EVENT ? find_provided_event(its_service, its_instance, its_event, lock) : nullptr;
+                    its_provided && !its_provided->accepts(its_eventgroup)) {
+                    // can never be served: nack without asking the application, which would count a subscriber that is not stored
+                    VSOMEIP_ERROR_P << "SUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "." << hex4(its_instance) << "."
+                                    << hex4(its_eventgroup) << ":" << hex4(its_event) << ":" << static_cast<uint16_t>(its_major)
+                                    << "] event offered with eventgroups={" << hex4_list(its_provided->groups()) << "}, not accepted.";
+                    send_subscribe_nack(its_client, its_service, its_instance, its_eventgroup, its_event, PENDING_SUBSCRIPTION_ID, lock);
+                } else if (auto its_info =
+                                   offered_services_.find({.key_ = {its_service, its_instance, its_major}, .minor_version_ = ANY_MINOR});
+                           its_info) {
+                    host_->on_subscription(
+                            its_service, its_instance, its_eventgroup, its_client, &_peer_data.sec_client_, _peer_data.env_, true,
+                            [this, self, its_client, its_filter, its_pending_id, its_service, its_instance, its_eventgroup, its_event,
+                             its_major, its_generation = _peer_data.lc_token_](const bool _subscription_accepted) {
+                                // lock before asking for the token to ensure that an intermediate clean-up is honored
+                                std::scoped_lock its_lock{provider_mutex_};
+                                // a peer subscription needs to be bound to the peers connection -> use the corresponding token for
+                                // this client id
+                                if (its_generation != provider_token(its_client, its_lock)) {
                                     VSOMEIP_INFO << "SUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "."
-                                                 << hex4(its_instance) << "." << hex4(its_eventgroup) << ":" << hex4(its_event) << ":"
-                                                 << static_cast<uint16_t>(its_major) << "] " << std::boolalpha
-                                                 << (its_pending_id != PENDING_SUBSCRIPTION_ID)
-                                                 << (_subscription_accepted ? " accepted" : "not accepted");
-                                });
-                    } else {
-                        send_subscribe_nack(its_client, its_service, its_instance, its_eventgroup, its_event, PENDING_SUBSCRIPTION_ID,
-                                            lock);
-                    }
-                }
-                VSOMEIP_INFO << "SUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "." << hex4(its_instance) << "."
-                             << hex4(its_eventgroup) << ":" << hex4(its_event) << ":" << static_cast<uint16_t>(its_major) << "] "
-                             << std::boolalpha << (its_pending_id != PENDING_SUBSCRIPTION_ID);
-            } else {
-                VSOMEIP_ERROR_P << "Subscribe command deserialization failed:" << utility::dump(_data, _size);
-            }
-            break;
-        }
-
-        case protocol::id_e::UNSUBSCRIBE_ID: {
-            if (protocol::subscribe_data its_data; protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
-
-                auto its_service = its_data.service_key_.service_;
-                auto its_instance = its_data.service_key_.instance_;
-                auto its_eventgroup = its_data.eventgroup_;
-                auto its_event = its_data.event_;
-                auto its_pending_id = its_data.pending_id_;
-
-                // Notify user asynchronously (informational only; unsubscription cannot be rejected)
-                host_->on_subscription(
-                        its_service, its_instance, its_eventgroup, its_client, &_peer_data.sec_client_, _peer_data.env_, false,
-                        [this, self = shared_from_this(), its_pending_id, its_client, its_service, its_instance, its_eventgroup, its_event,
-                         its_generation = _peer_data.lc_token_](bool) {
-                            // lock before asking for the token to ensure that an intermediate clean-up is honored
-                            std::scoped_lock its_lock{provider_mutex_};
-                            if (its_generation
-                                != (its_pending_id != PENDING_SUBSCRIPTION_ID ? lc_count_.load() : provider_token(its_client, its_lock))) {
-                                VSOMEIP_INFO << "UNSUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "."
-                                             << hex4(its_instance) << "." << hex4(its_eventgroup) << ":" << hex4(its_event) << "] "
-                                             << std::boolalpha << (its_pending_id != PENDING_SUBSCRIPTION_ID)
-                                             << " client connection superseded, discarding stale continuation.";
-                                return;
-                            }
-                            uint32_t its_remote_subscriber_count(0);
-                            if (its_pending_id == PENDING_SUBSCRIPTION_ID) {
-                                // Local subscriber: withdraw subscription
-                                unsubscribe_base(its_client, its_service, its_instance, its_eventgroup, its_event, its_lock);
-                            } else {
-                                // Remote subscriber: withdraw subscription only if no more remote subscriber exists
-                                its_remote_subscriber_count =
-                                        get_remote_subscriber_count(its_service, its_instance, its_eventgroup, false, its_lock);
-                                if (!its_remote_subscriber_count) {
-                                    unsubscribe_base(VSOMEIP_ROUTING_CLIENT, its_service, its_instance, its_eventgroup, its_event,
-                                                     its_lock);
+                                                 << hex4(its_instance) << "." << hex4(its_eventgroup) << ":" << hex4(its_event)
+                                                 << "] client connection superseded, discarding stale continuation.";
+                                    return;
                                 }
-                                auto const its_major = find_offered_major(its_service, its_instance, its_lock);
-                                std::scoped_lock lock{mutex_};
-                                if (sender_) {
-                                    if (!sender_->send(protocol::create_unsubscribe_ack_cmd(
-                                                get_client(), {.service_ = its_service, .instance_ = its_instance, .major_ = its_major},
-                                                its_eventgroup, its_pending_id))) {
-                                        VSOMEIP_ERROR_P << "Failed to send UNSUBSCRIBE_ACK for [" << hex4(its_service) << "."
-                                                        << hex4(its_instance) << "." << hex4(its_eventgroup) << "]";
-                                    }
+                                bool const is_inserted = _subscription_accepted
+                                        && insert_subscription(its_service, its_instance, its_eventgroup, its_event, its_filter, its_client,
+                                                               its_lock);
+                                if (!is_inserted) {
+                                    send_subscribe_nack(its_client, its_service, its_instance, its_eventgroup, its_event,
+                                                        PENDING_SUBSCRIPTION_ID, its_lock);
                                 } else {
-                                    VSOMEIP_ERROR_P << "Failed due to a missing sender";
+                                    // NOTE: order matters, send ACK _after_ inserting
+                                    // the subscription
+                                    send_subscribe_ack(its_client, its_service, its_instance, its_eventgroup, its_event,
+                                                       PENDING_SUBSCRIPTION_ID, its_lock);
+                                    notify_one_current_value(its_client, its_service, its_instance, its_eventgroup, its_event, its_lock);
                                 }
-                            }
+
+                                VSOMEIP_INFO << "SUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "." << hex4(its_instance)
+                                             << "." << hex4(its_eventgroup) << ":" << hex4(its_event) << ":"
+                                             << static_cast<uint16_t>(its_major) << "] " << std::boolalpha
+                                             << (its_pending_id != PENDING_SUBSCRIPTION_ID)
+                                             << (is_inserted ? " accepted" : " not accepted");
+                            });
+                } else {
+                    send_subscribe_nack(its_client, its_service, its_instance, its_eventgroup, its_event, PENDING_SUBSCRIPTION_ID, lock);
+                }
+            }
+            VSOMEIP_INFO << "SUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "." << hex4(its_instance) << "."
+                         << hex4(its_eventgroup) << ":" << hex4(its_event) << ":" << static_cast<uint16_t>(its_major) << "] "
+                         << std::boolalpha << (its_pending_id != PENDING_SUBSCRIPTION_ID);
+        } else {
+            VSOMEIP_ERROR_P << "Subscribe command deserialization failed:" << utility::dump(_data, _size);
+        }
+        return;
+    }
+    case protocol::id_e::UNSUBSCRIBE_ID: {
+        if (protocol::subscribe_data its_data; protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
+
+            auto its_service = its_data.service_key_.service;
+            auto its_instance = its_data.service_key_.instance;
+            auto its_eventgroup = its_data.eventgroup_;
+            auto its_event = its_data.event_;
+            auto its_pending_id = its_data.pending_id_;
+
+            // Notify user asynchronously (informational only; unsubscription cannot be rejected)
+            host_->on_subscription(
+                    its_service, its_instance, its_eventgroup, its_client, &_peer_data.sec_client_, _peer_data.env_, false,
+                    [this, self = shared_from_this(), its_pending_id, its_client, its_service, its_instance, its_eventgroup, its_event,
+                     its_generation = _peer_data.lc_token_](bool) {
+                        // lock before asking for the token to ensure that an intermediate clean-up is honored
+                        std::scoped_lock its_lock{provider_mutex_};
+                        if (its_generation
+                            != (its_pending_id != PENDING_SUBSCRIPTION_ID ? lc_count_.load() : provider_token(its_client, its_lock))) {
                             VSOMEIP_INFO << "UNSUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "." << hex4(its_instance)
-                                         << "." << hex4(its_eventgroup) << "." << hex4(its_event) << "] " << std::boolalpha
-                                         << (its_pending_id != PENDING_SUBSCRIPTION_ID) << " subscribers=" << its_remote_subscriber_count;
-                        });
-                VSOMEIP_INFO << "UNSUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "." << hex4(its_instance) << "."
-                             << hex4(its_eventgroup) << "." << hex4(its_event) << "] " << std::boolalpha
-                             << (its_pending_id != PENDING_SUBSCRIPTION_ID);
-
-            } else {
-                VSOMEIP_ERROR_P << "Unsubscribe command deserialization failed: " << utility::dump(_data, _size);
-            }
-            break;
-        }
-
-        case protocol::id_e::EXPIRE_ID: {
-            if (protocol::subscribe_data its_data; protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
-
-                auto its_service = its_data.service_key_.service_;
-                auto its_instance = its_data.service_key_.instance_;
-                auto its_eventgroup = its_data.eventgroup_;
-                auto its_event = its_data.event_;
-                auto its_pending_id = its_data.pending_id_;
-
-                host_->on_subscription(
-                        its_service, its_instance, its_eventgroup, its_client, &_peer_data.sec_client_, _peer_data.env_, false,
-                        [this, self = shared_from_this(), its_pending_id, its_client, its_service, its_instance, its_eventgroup, its_event,
-                         lc_token = _peer_data.lc_token_](bool) {
-                            // lock before asking for the token to ensure that an intermediate clean-up is honored
-                            std::scoped_lock its_lock{provider_mutex_};
-                            // expire commands are only send from the stub -> check validity of the "sender_"
-                            if (lc_token != lc_count_) {
-                                VSOMEIP_INFO << "EXPIRED SUBSCRIPTION(" << hex4(its_client) << "): [" << hex4(its_service) << "."
-                                             << hex4(its_instance) << "." << hex4(its_eventgroup) << ":" << hex4(its_event)
-                                             << "] router connection superseded, discarding stale continuation.";
-                                return;
+                                         << "." << hex4(its_eventgroup) << ":" << hex4(its_event) << "] " << std::boolalpha
+                                         << (its_pending_id != PENDING_SUBSCRIPTION_ID)
+                                         << " client connection superseded, discarding stale continuation.";
+                            return;
+                        }
+                        uint32_t its_remote_subscriber_count(0);
+                        if (its_pending_id == PENDING_SUBSCRIPTION_ID) {
+                            // Local subscriber: withdraw subscription
+                            unsubscribe_base(its_client, its_service, its_instance, its_eventgroup, its_event, its_lock);
+                        } else {
+                            // Remote subscriber: withdraw subscription only if no more remote subscriber exists
+                            its_remote_subscriber_count =
+                                    get_remote_subscriber_count(its_service, its_instance, its_eventgroup, false, its_lock);
+                            if (!its_remote_subscriber_count) {
+                                unsubscribe_base(VSOMEIP_ROUTING_CLIENT, its_service, its_instance, its_eventgroup, its_event, its_lock);
                             }
-                            uint32_t its_remote_subscriber_count{0};
-                            if (its_pending_id == PENDING_SUBSCRIPTION_ID) {
-                                // Local subscriber: withdraw subscription
-                                unsubscribe_base(its_client, its_service, its_instance, its_eventgroup, its_event, its_lock);
-                            } else {
-                                // Remote subscriber: withdraw subscription only if no more remote subscriber exists
-                                its_remote_subscriber_count =
-                                        get_remote_subscriber_count(its_service, its_instance, its_eventgroup, false, its_lock);
-                                if (!its_remote_subscriber_count) {
-                                    unsubscribe_base(VSOMEIP_ROUTING_CLIENT, its_service, its_instance, its_eventgroup, its_event,
-                                                     its_lock);
-                                }
-                            }
-                            VSOMEIP_INFO << "EXPIRED SUBSCRIPTION(" << hex4(its_client) << "): [" << hex4(its_service) << "."
-                                         << hex4(its_instance) << "." << hex4(its_eventgroup) << "." << hex4(its_event) << "] "
-                                         << std::boolalpha << (its_pending_id != PENDING_SUBSCRIPTION_ID) << " "
-                                         << its_remote_subscriber_count;
-                        });
-                VSOMEIP_INFO << "EXPIRED SUBSCRIPTION(" << hex4(its_client) << "): [" << hex4(its_service) << "." << hex4(its_instance)
-                             << "." << hex4(its_eventgroup) << "." << hex4(its_event) << "] " << std::boolalpha
-                             << (its_pending_id != PENDING_SUBSCRIPTION_ID);
-            } else {
-                VSOMEIP_ERROR_P << "Expire deserialization failed: " << utility::dump(_data, _size);
-            }
-            break;
-        }
-
-        case protocol::id_e::SUBSCRIBE_NACK_ID: {
-            if (protocol::subscribe_answer_data its_data;
-                protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
-
-                on_subscribe_outcome(its_data.subscriber_, its_data.service_key_.service_, its_data.service_key_.instance_,
-                                     its_data.eventgroup_, its_data.event_, subscription_outcome_e::REJECTED);
-                VSOMEIP_INFO << "SUBSCRIBE NACK(" << hex4(its_client) << "): [" << its_data.service_key_ << "."
-                             << hex4(its_data.eventgroup_) << "." << hex4(its_data.event_) << "]";
-            } else {
-                VSOMEIP_ERROR_P << "Subscribe nack command deserialization failed: " << utility::dump(_data, _size);
-            }
-            break;
-        }
-
-        case protocol::id_e::SUBSCRIBE_ACK_ID: {
-            if (protocol::subscribe_answer_data its_data;
-                protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
-
-                on_subscribe_outcome(its_data.subscriber_, its_data.service_key_.service_, its_data.service_key_.instance_,
-                                     its_data.eventgroup_, its_data.event_, subscription_outcome_e::OK);
-                VSOMEIP_INFO << "SUBSCRIBE ACK(" << hex4(its_client) << "): [" << its_data.service_key_ << "." << hex4(its_data.eventgroup_)
-                             << "." << hex4(its_data.event_) << "]";
-            } else {
-                VSOMEIP_ERROR_P << "Subscribe ack command deserialization failed: " << utility::dump(_data, _size);
-            }
-            break;
-        }
-
-        case protocol::id_e::OFFERED_SERVICES_RESPONSE_ID: {
-            auto const its_payload_size = _size - parsed_hdr_bytes;
-            if (std::vector<protocol::service_data> its_services;
-                its_payload_size == 0 || protocol::deserialize(its_services, _data + parsed_hdr_bytes, its_payload_size)) {
-                if (is_from_routing) {
-                    on_offered_services_info(its_services);
-                } else {
-                    VSOMEIP_ERROR_P << "Client 0x" << hex4(get_client()) << " received a offered_services message from client 0x"
-                                    << hex4(its_client) << " which is not the router!";
-                }
-            } else {
-                VSOMEIP_ERROR_P << "Offered services response command deserialization failed, memory: " << utility::dump(_data, _size);
-            }
-            break;
-        }
-        case protocol::id_e::RESEND_PROVIDED_EVENTS_ID: {
-            if (pending_remote_offer_id_t its_remote_offer_id;
-                protocol::deserialize(its_remote_offer_id, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
-                resend_provided_event_registrations();
-
-                std::scoped_lock lock{mutex_};
-                if (sender_) {
-                    if (sender_->send(protocol::create_resend_provided_events_cmd(get_client(), its_remote_offer_id))) {
-                        VSOMEIP_INFO << "RESEND_PROVIDED_EVENTS(" << hex4(its_client) << ")";
-                    } else {
-                        VSOMEIP_ERROR_P << "Failed to send RESEND_PROVIDED_EVENTS for client 0x" << hex4(its_client);
-                    }
-                } else {
-                    VSOMEIP_WARNING_P << "Failed due to a missing sender";
-                }
-            } else {
-                VSOMEIP_ERROR_P << "Resend provided events command deserialization failed, memory: " << utility::dump(_data, _size);
-            }
-            break;
-        }
-#ifndef VSOMEIP_DISABLE_SECURITY
-        case protocol::id_e::UPDATE_SECURITY_POLICY_INT_ID:
-            is_internal_policy_update = true;
-            [[fallthrough]];
-        case protocol::id_e::UPDATE_SECURITY_POLICY_ID: {
-            if (is_from_routing) {
-                if (protocol::update_security_policy_data its_data;
-                    protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
-                    auto its_policy = std::make_shared<policy>();
-                    const byte_t* ptr = its_data.policy_.data();
-                    uint32_t size = static_cast<uint32_t>(its_data.policy_.size());
-                    if (its_data.policy_.size() == 0 || !its_policy->deserialize(ptr, size)) {
-                        VSOMEIP_ERROR << "vSomeIP Security: Policy deserialization failed: " << utility::dump(_data, _size);
-                        break;
-                    }
-
-                    uid_t its_uid;
-                    gid_t its_gid;
-                    if (its_policy->get_uid_gid(its_uid, its_gid)) {
-                        if (is_internal_policy_update || get_policy_manager()->is_policy_update_allowed(its_uid, its_policy)) {
-                            get_policy_manager()->update_security_policy(its_uid, its_gid, its_policy);
+                            auto const its_major = find_offered_major(its_service, its_instance, its_lock);
                             std::scoped_lock lock{mutex_};
                             if (sender_) {
-                                if (!sender_->send(
-                                            protocol::create_update_security_policy_response_cmd(get_client(), its_data.update_id_))) {
-                                    VSOMEIP_ERROR_P << "Failed to send UPDATE_SECURITY_POLICY_RESPONSE for uid/gid " << its_uid << "/"
-                                                    << its_gid;
+                                if (!sender_->send(protocol::create_unsubscribe_ack_cmd(
+                                            state_machine_->client(),
+                                            {.service = its_service, .instance = its_instance, .major = its_major}, its_eventgroup,
+                                            its_pending_id))) {
+                                    VSOMEIP_ERROR << VSOMEIP_LOG_PREFIX << "::on_message(UNSUBSCRIBE): Failed to send UNSUBSCRIBE_ACK"
+                                                  << " for [" << hex4(its_service) << "." << hex4(its_instance) << "."
+                                                  << hex4(its_eventgroup) << "]";
                                 }
                             } else {
-                                VSOMEIP_ERROR_P << "Failed due to a missing sender";
+                                VSOMEIP_ERROR << VSOMEIP_LOG_PREFIX << "::on_message(UNSUBSCRIBE): Failed due to a missing sender";
                             }
                         }
-                    } else {
-                        VSOMEIP_ERROR << "vSomeIP Security: Policy has no valid uid/gid!";
-                    }
-                } else {
-                    VSOMEIP_ERROR << "vSomeIP Security: Policy deserialization failed: " << utility::dump(_data, _size);
-                }
-            } else {
-                VSOMEIP_ERROR_P << "Client 0x" << hex4(get_client()) << " received a policy update from client 0x" << hex4(its_client)
-                                << " which is not the router!";
-            }
-            break;
+                        VSOMEIP_INFO << "UNSUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "." << hex4(its_instance)
+                                     << "." << hex4(its_eventgroup) << "." << hex4(its_event) << "] " << std::boolalpha
+                                     << (its_pending_id != PENDING_SUBSCRIPTION_ID) << " subscribers=" << its_remote_subscriber_count;
+                    });
+            VSOMEIP_INFO << "UNSUBSCRIBE(" << hex4(its_client) << "): [" << hex4(its_service) << "." << hex4(its_instance) << "."
+                         << hex4(its_eventgroup) << "." << hex4(its_event) << "] " << std::boolalpha
+                         << (its_pending_id != PENDING_SUBSCRIPTION_ID);
+
+        } else {
+            VSOMEIP_ERROR_P << "Unsubscribe command deserialization failed: " << utility::dump(_data, _size);
         }
+        return;
+    }
+    case protocol::id_e::SUBSCRIBE_NACK_ID: {
+        if (protocol::subscribe_answer_data its_data; protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
 
-        case protocol::id_e::REMOVE_SECURITY_POLICY_ID: {
-            if (is_from_routing) {
-                if (protocol::remove_security_policy_data its_data;
-                    protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
+            on_subscribe_outcome(its_data.subscriber_, its_data.service_key_.service, its_data.service_key_.instance, its_data.eventgroup_,
+                                 its_data.event_, subscription_outcome_e::REJECTED);
+            VSOMEIP_INFO << "SUBSCRIBE NACK(" << hex4(its_client) << "): [" << its_data.service_key_ << "." << hex4(its_data.eventgroup_)
+                         << "." << hex4(its_data.event_) << "]";
+        } else {
+            VSOMEIP_ERROR_P << "Subscribe nack command deserialization failed: " << utility::dump(_data, _size);
+        }
+        return;
+    }
+    case protocol::id_e::SUBSCRIBE_ACK_ID: {
+        if (protocol::subscribe_answer_data its_data; protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
 
-                    uid_t its_uid(its_data.uid_);
-                    gid_t its_gid(its_data.gid_);
+            on_subscribe_outcome(its_data.subscriber_, its_data.service_key_.service, its_data.service_key_.instance, its_data.eventgroup_,
+                                 its_data.event_, subscription_outcome_e::OK);
+            VSOMEIP_INFO << "SUBSCRIBE ACK(" << hex4(its_client) << "): [" << its_data.service_key_ << "." << hex4(its_data.eventgroup_)
+                         << "." << hex4(its_data.event_) << "]";
+        } else {
+            VSOMEIP_ERROR_P << "Subscribe ack command deserialization failed: " << utility::dump(_data, _size);
+        }
+        return;
+    }
+    case protocol::id_e::CONFIG_ID: {
+        std::vector<std::pair<std::string, std::string>> its_configs;
+        protocol::deserialize(its_configs, _data + parsed_hdr_bytes, its_header.length_);
+        for (auto const& [key, value] : its_configs) {
+            if (key == "hostname") {
+                lazy_load(value);
+                break; // break inner loop
+            }
+        }
+        return;
+    }
+    default:
+        // probably a router command, keep going
+        break;
+    }
 
-                    if (get_policy_manager()->is_policy_removal_allowed(its_uid)) {
-                        get_policy_manager()->remove_security_policy(its_uid, its_gid);
-                        std::scoped_lock lock{mutex_};
-                        if (sender_) {
-                            if (!sender_->send(protocol::create_remove_security_policy_response_cmd(get_client(), its_data.update_id_))) {
-                                VSOMEIP_ERROR_P << "Failed to send REMOVE_SECURITY_POLICY_RESPONSE for uid/gid " << its_uid << "/"
-                                                << its_gid;
-                            }
+    if (!is_from_routing) {
+        VSOMEIP_ERROR_P << "Client 0x" << hex4(get_client()) << " received a message with command " << its_id << " from 0x"
+                        << hex4(its_client) << " which is not the router!";
+        return;
+    }
+
+#ifndef VSOMEIP_DISABLE_SECURITY
+    bool is_internal_policy_update = false;
+#endif
+    switch (its_id) {
+    case protocol::id_e::ASSIGN_CLIENT_ACK_ID: {
+        if (protocol::assign_client_ack_data its_data;
+            protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
+            on_client_assign_ack(its_data.assigned_, its_data.session_, !_peer_data.routing_address_.is_unspecified(), its_data.policies_);
+        } else {
+            VSOMEIP_ERROR_P << "Assign client ack command deserialization failed memory: " << utility::dump(_data, _size);
+            // If it fails early, tear the
+            // sender down so it restarts registration
+            std::scoped_lock lock{mutex_};
+            if (sender_) {
+                sender_->request_cleanup(true);
+            }
+        }
+        return;
+    }
+    case protocol::id_e::ROUTING_INFO_ID: {
+        on_routing_info(_data + parsed_hdr_bytes, _size - parsed_hdr_bytes);
+        return;
+    }
+    case protocol::id_e::EXPIRE_ID: {
+        if (protocol::subscribe_data its_data; protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
+
+            auto its_service = its_data.service_key_.service;
+            auto its_instance = its_data.service_key_.instance;
+            auto its_eventgroup = its_data.eventgroup_;
+            auto its_event = its_data.event_;
+            auto its_pending_id = its_data.pending_id_;
+
+            host_->on_subscription(
+                    its_service, its_instance, its_eventgroup, its_client, &_peer_data.sec_client_, _peer_data.env_, false,
+                    [this, self = shared_from_this(), its_pending_id, its_client, its_service, its_instance, its_eventgroup, its_event,
+                     lc_token = _peer_data.lc_token_](bool) {
+                        // lock before asking for the token to ensure that an intermediate clean-up is honored
+                        std::scoped_lock its_lock{provider_mutex_};
+                        // expire commands are only send from the router -> check validity of the "sender_"
+                        if (lc_token != lc_count_) {
+                            VSOMEIP_INFO << "EXPIRED SUBSCRIPTION(" << hex4(its_client) << "): [" << hex4(its_service) << "."
+                                         << hex4(its_instance) << "." << hex4(its_eventgroup) << ":" << hex4(its_event)
+                                         << "] router connection superseded, discarding stale continuation.";
+                            return;
+                        }
+                        uint32_t its_remote_subscriber_count{0};
+                        if (its_pending_id == PENDING_SUBSCRIPTION_ID) {
+                            // Local subscriber: withdraw subscription
+                            unsubscribe_base(its_client, its_service, its_instance, its_eventgroup, its_event, its_lock);
                         } else {
-                            VSOMEIP_ERROR_P << "Failed due to a missing sender";
+                            // Remote subscriber: withdraw subscription only if no more remote subscriber exists
+                            its_remote_subscriber_count =
+                                    get_remote_subscriber_count(its_service, its_instance, its_eventgroup, false, its_lock);
+                            if (!its_remote_subscriber_count) {
+                                unsubscribe_base(VSOMEIP_ROUTING_CLIENT, its_service, its_instance, its_eventgroup, its_event, its_lock);
+                            }
                         }
+                        VSOMEIP_INFO << "EXPIRED SUBSCRIPTION(" << hex4(its_client) << "): [" << hex4(its_service) << "."
+                                     << hex4(its_instance) << "." << hex4(its_eventgroup) << "." << hex4(its_event) << "] "
+                                     << std::boolalpha << (its_pending_id != PENDING_SUBSCRIPTION_ID) << " " << its_remote_subscriber_count;
+                    });
+
+            VSOMEIP_INFO << "EXPIRED SUBSCRIPTION(" << hex4(its_client) << "): [" << hex4(its_service) << "." << hex4(its_instance) << "."
+                         << hex4(its_eventgroup) << "." << hex4(its_event) << "] " << std::boolalpha
+                         << (its_pending_id != PENDING_SUBSCRIPTION_ID);
+        } else {
+            VSOMEIP_ERROR_P << "Expire deserialization failed: " << utility::dump(_data, _size);
+        }
+        return;
+    }
+    case protocol::id_e::OFFERED_SERVICES_RESPONSE_ID: {
+        auto const its_payload_size = _size - parsed_hdr_bytes;
+        if (std::vector<protocol::service_data> its_services;
+            its_payload_size == 0 || protocol::deserialize(its_services, _data + parsed_hdr_bytes, its_payload_size)) {
+            on_offered_services_info(its_services);
+        } else {
+            VSOMEIP_ERROR_P << "Offered services response command deserialization failed, memory: " << utility::dump(_data, _size);
+        }
+        return;
+    }
+    case protocol::id_e::RESEND_PROVIDED_EVENTS_ID: {
+        if (pending_remote_offer_id_t its_remote_offer_id;
+            protocol::deserialize(its_remote_offer_id, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
+            resend_provided_event_registrations();
+
+            std::scoped_lock lock{mutex_};
+            if (sender_) {
+                if (sender_->send(protocol::create_resend_provided_events_cmd(state_machine_->client(), its_remote_offer_id))) {
+                    VSOMEIP_INFO << "RESEND_PROVIDED_EVENTS(" << hex4(its_client) << ")";
+                } else {
+                    VSOMEIP_ERROR_P << "Failed to send RESEND_PROVIDED_EVENTS for client 0x" << hex4(its_client);
+                }
+            } else {
+                VSOMEIP_WARNING_P << "Failed due to a missing sender";
+            }
+        } else {
+            VSOMEIP_ERROR_P << "Resend provided events command deserialization failed, memory: " << utility::dump(_data, _size);
+        }
+        return;
+    }
+#ifndef VSOMEIP_DISABLE_SECURITY
+    case protocol::id_e::UPDATE_SECURITY_POLICY_INT_ID:
+        is_internal_policy_update = true;
+        [[fallthrough]];
+    case protocol::id_e::UPDATE_SECURITY_POLICY_ID: {
+        if (protocol::update_security_policy_data its_data;
+            protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
+            if (apply_security_policy_update(its_data, is_internal_policy_update)) {
+                std::scoped_lock lock{mutex_};
+                if (sender_) {
+                    if (!sender_->send(
+                                protocol::create_update_security_policy_response_cmd(state_machine_->client(), its_data.update_id_))) {
+                        VSOMEIP_ERROR_P << "Failed to send UPDATE_SECURITY_POLICY_RESPONSE for update id " << its_data.update_id_;
                     }
                 } else {
-                    VSOMEIP_ERROR_P << "Remove security policy command deserialization failed, memory: " << utility::dump(_data, _size);
+                    VSOMEIP_ERROR_P << "Failed due to a missing sender";
                 }
-            } else {
-                VSOMEIP_ERROR_P << "Client 0x" << hex4(get_client()) << " received a remove_security_policy message from client 0x"
-                                << hex4(its_client) << " which is not the router!";
             }
-            break;
+        } else {
+            VSOMEIP_ERROR << "vSomeIP Security: Policy deserialization failed: " << utility::dump(_data, _size);
         }
+        return;
+    }
+    case protocol::id_e::REMOVE_SECURITY_POLICY_ID: {
+        if (protocol::remove_security_policy_data its_data;
+            protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
 
-        case protocol::id_e::DISTRIBUTE_SECURITY_POLICIES_ID: {
-            if (is_from_routing) {
-                if (std::vector<std::shared_ptr<policy>> its_data;
-                    protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
-                    for (auto p : its_data) {
-                        uid_t its_uid;
-                        gid_t its_gid;
-                        p->get_uid_gid(its_uid, its_gid);
+            uid_t its_uid(its_data.uid_);
+            gid_t its_gid(its_data.gid_);
 
-                        if (get_policy_manager()->is_policy_update_allowed(its_uid, p)) {
-                            get_policy_manager()->update_security_policy(its_uid, its_gid, p);
-                        }
+            if (get_policy_manager()->is_policy_removal_allowed(its_uid)) {
+                get_policy_manager()->remove_security_policy(its_uid, its_gid);
+                std::scoped_lock lock{mutex_};
+                if (sender_) {
+                    if (!sender_->send(
+                                protocol::create_remove_security_policy_response_cmd(state_machine_->client(), its_data.update_id_))) {
+                        VSOMEIP_ERROR_P << "Failed to send REMOVE_SECURITY_POLICY_RESPONSE for uid/gid " << its_uid << "/" << its_gid;
                     }
                 } else {
-                    VSOMEIP_ERROR_P << "Distribute security policies command deserialization failed: " << utility::dump(_data, _size);
+                    VSOMEIP_ERROR_P << "Failed due to a missing sender";
                 }
-            } else {
-                VSOMEIP_ERROR_P << "Client 0x" << hex4(get_client()) << " received a distribute_security_policies message from client 0x"
-                                << hex4(its_client) << " which is not the router!";
             }
-            break;
+        } else {
+            VSOMEIP_ERROR_P << "Remove security policy command deserialization failed, memory: " << utility::dump(_data, _size);
         }
+        return;
+    }
+    case protocol::id_e::DISTRIBUTE_SECURITY_POLICIES_ID: {
+        if (std::vector<std::shared_ptr<policy>> its_data;
+            protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
+            for (auto p : its_data) {
+                uid_t its_uid;
+                gid_t its_gid;
+                p->get_uid_gid(its_uid, its_gid);
 
-        case protocol::id_e::UPDATE_SECURITY_CREDENTIALS_ID: {
-            if (is_from_routing) {
-                if (std::vector<std::pair<uid_t, gid_t>> its_data;
-                    protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
-                    on_update_security_credentials(its_data);
-                } else {
-                    VSOMEIP_ERROR_P << "Update security credentials command deserialization failed: " << utility::dump(_data, _size);
+                if (get_policy_manager()->is_policy_update_allowed(its_uid, p)) {
+                    get_policy_manager()->update_security_policy(its_uid, its_gid, p);
                 }
-            } else {
-                VSOMEIP_ERROR_P << "Client 0x" << hex4(get_client()) << " received an update_security_credentials message from client 0x"
-                                << hex4(its_client) << " which is not the router!";
             }
-            break;
+        } else {
+            VSOMEIP_ERROR_P << "Distribute security policies command deserialization failed: " << utility::dump(_data, _size);
         }
+        return;
+    }
+    case protocol::id_e::UPDATE_SECURITY_CREDENTIALS_ID: {
+        if (std::vector<std::pair<uid_t, gid_t>> its_data;
+            protocol::deserialize(its_data, _data + parsed_hdr_bytes, _size - parsed_hdr_bytes)) {
+            on_update_security_credentials(its_data);
+        } else {
+            VSOMEIP_ERROR_P << "Update security credentials command deserialization failed: " << utility::dump(_data, _size);
+        }
+        return;
+    }
 #endif // !VSOMEIP_DISABLE_SECURITY
-        case protocol::id_e::CONFIG_ID: {
-            std::vector<std::pair<std::string, std::string>> its_configs;
-            protocol::deserialize(its_configs, _data + parsed_hdr_bytes, its_header.length_);
-            for (auto const& [key, value] : its_configs) {
-                if (key == "hostname") {
-                    lazy_load(value);
-                    break;
-                }
-            }
-            break;
-        }
-        default:
-            break;
-        }
-    } else {
-        VSOMEIP_ERROR_P << "Deserialization of command header failed, memory: " << utility::dump(_data, _size);
+    default:
+        VSOMEIP_ERROR_P << "Unknown router command " << its_id << ", memory: " << utility::dump(_data, _size);
+        return;
     }
 }
 
@@ -1507,8 +1505,12 @@ void routing_manager_client::on_routing_info(const byte_t* _data, uint32_t _size
                     VSOMEIP_INFO_P << "Old client 0x" << hex4(old_client) << " removed due to new client 0x" << hex4(its_client) << " @ "
                                    << its_address.to_string() + ":" << its_port;
 
-                    // Drop old_client's stale consumer entry (this additionally ensures its offered services are re-requested).
-                    cleanup_client(old_client, true, connection_role_e::consumer);
+                    // Drop old_client's stale consumer entry; its endpoint's cleanup handler retires
+                    // the services and re-requests them. If no endpoint was ever created there is
+                    // nothing to tear down, this entry overwrites the stale availability
+                    if (auto its_stale_ep = find_consumer_ep(old_client); its_stale_ep) {
+                        its_stale_ep->request_cleanup(true);
+                    }
 
                     // Drop old_client's stale provider entry only if that endpoint is still bound to old_client.
                     std::scoped_lock provider_lock{provider_mutex_};
@@ -1517,7 +1519,7 @@ void routing_manager_client::on_routing_info(const byte_t* _data, uint32_t _size
                         its_provider_ep && its_provider_ep->connected_client() == old_client) {
                         VSOMEIP_INFO_P << "Dropping stale provider endpoint of old client 0x" << hex4(old_client) << " @ "
                                        << its_address.to_string() << ":" << static_cast<port_t>(its_port + 1);
-                        its_provider_ep->trigger_error();
+                        its_provider_ep->request_cleanup(true);
                     }
                 }
             }
@@ -1564,15 +1566,15 @@ void routing_manager_client::on_routing_info(const byte_t* _data, uint32_t _size
                     data.sec_client_ = its_reported_sec_client;
                 }
                 for (const auto& s : e.services_) {
-                    const auto its_service(s.key_.service_);
-                    const auto its_instance(s.key_.instance_);
-                    const auto its_major(s.key_.major_);
+                    const auto its_service(s.key_.service);
+                    const auto its_instance(s.key_.instance);
+                    const auto its_major(s.key_.major);
                     const auto its_minor(s.minor_version_);
 
                     // Ignore a stale RIE_ADD for a service this client no longer requests (e.g. it
                     // was in flight when release_service() ran).
                     auto const requested = [&](instance_t _instance) {
-                        protocol::service_data const sd{.key_ = {.service_ = its_service, .instance_ = _instance, .major_ = ANY_MAJOR},
+                        protocol::service_data const sd{.key_ = {.service = its_service, .instance = _instance, .major = ANY_MAJOR},
                                                         .minor_version_ = ANY_MINOR};
                         return requests_.contains(sd);
                     };
@@ -1595,9 +1597,12 @@ void routing_manager_client::on_routing_info(const byte_t* _data, uint32_t _size
                     }
                 }
             }
-            for (auto const& sub : collected_subscriptions) {
-                const auto& [its_service, its_instance] = sub.service_instance_;
-                send_subscribe(get_client(), its_service, its_instance, sub.eventgroup_, sub.major_, sub.event_, sub.filter_);
+            if (!collected_subscriptions.empty()) {
+                client_t const its_own_client = get_registered_client();
+                for (auto const& sub : collected_subscriptions) {
+                    const auto& [its_service, its_instance] = sub.service_instance_;
+                    send_subscribe(its_own_client, its_service, its_instance, sub.eventgroup_, sub.major_, sub.event_, sub.filter_);
+                }
             }
             break;
         }
@@ -1605,8 +1610,8 @@ void routing_manager_client::on_routing_info(const byte_t* _data, uint32_t _size
         case protocol::routing_info_entry_type_e::RIE_DELETE_SERVICE_INSTANCE: {
             std::scoped_lock its_lock(consumer_mutex_);
             for (const auto& s : e.services_) {
-                const bool was_available = available_services_.remove(s.key_.service_, s.key_.instance_, s.key_.major_);
-                on_stop_offer_service(s.key_.service_, s.key_.instance_, s.key_.major_, s.minor_version_, was_available, its_lock);
+                const bool was_available = available_services_.remove(s.key_.service, s.key_.instance, s.key_.major);
+                on_stop_offer_service(s.key_.service, s.key_.instance, s.key_.major, s.minor_version_, was_available, its_lock);
             }
             break;
         }
@@ -1624,7 +1629,7 @@ void routing_manager_client::on_offered_services_info(std::vector<protocol::serv
     its_offered_services_info.reserve(_services.size());
 
     for (const auto& s : _services) {
-        its_offered_services_info.push_back(std::make_pair(s.key_.service_, s.key_.instance_));
+        its_offered_services_info.push_back(std::make_pair(s.key_.service, s.key_.instance));
     }
 
     host_->on_offered_services_info(its_offered_services_info);
@@ -1636,6 +1641,24 @@ void routing_manager_client::reconnect() {
         // will be dropped
         std::scoped_lock provider_lock(provider_mutex_);
         ++provider_token_;
+    }
+    {
+        // No further routing info arrives as the sender was stopped before reconnecting.
+        // Drop the routing info for which no consumer endpoint was created, so that a racing subscribe or
+        // request can no longer create one once the consumer endpoints flush begins.
+        // The entries with an endpoint are kept.
+        std::scoped_lock consumer_lock{consumer_mutex_};
+        for (auto it = consumer_.begin(); it != consumer_.end();) {
+            if (!it->second.ep_) {
+                auto removed = available_services_.remove_all_for_client(it->first);
+                for (auto const& [its_service, its_instance, its_major, its_minor, its_client] : removed) {
+                    on_stop_offer_service(its_service, its_instance, its_major, its_minor, true, consumer_lock);
+                }
+                it = consumer_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
     {
         std::scoped_lock lock{mutex_};
@@ -1660,31 +1683,52 @@ void routing_manager_client::reconnect() {
         }
     }
 
+    auto when_provider_cleaned = reconnect_request_cleanup_provider();
+    if (!when_provider_cleaned) {
+        return;
+    }
+    auto when_consumer_cleaned = reconnect_request_cleanup_consumer();
+    if (!when_consumer_cleaned) {
+        return;
+    }
+    async::when_all(when_provider_cleaned, when_consumer_cleaned).then([weak_self = weak_from_this()] {
+        if (auto self = weak_self.lock(); self) {
+            // The finish reconnect can be cancelled if we receive a stop before all endpoints are stopped
+            self->finish_reconnect();
+        }
+    });
+}
+
+void routing_manager_client::finish_reconnect() {
     // Clean-up Phase
     //
     {
         std::scoped_lock provider_lock(provider_mutex_);
         clear_remote_subscriptions(provider_lock);
         cleanup_subscriber(provider_lock);
-        // by clearing the provider endpoints under the provider_lock it is guaranteed
-        // that any in-flight subscription continuation will be invalidated
-        clear_provider_endpoints(provider_lock);
         ++lc_count_;
     }
-    // it is not guaranteed that all routing data was used for creating an endpoint
-    // therefore it is better to remove the whole set, without a dependency to
-    // a client id.
-    cleanup_consumer();
+
+    {
+        std::scoped_lock lock{consumer_mutex_};
+        // it is not guaranteed that all routing data was used for creating an endpoint
+        // therefore it is better to remove the whole set, without a dependency to
+        // a client id.
+        auto removed = available_services_.clear();
+        for (auto const& [service, instance, major, minor, client] : removed) {
+            on_stop_offer_service(service, instance, major, minor, true, lock);
+        }
+        // the teardowns above erased only the entries that had an endpoint
+        consumer_.clear();
+    }
 
     // Restart Phase
     //
     VSOMEIP_INFO_P << "Application/Client 0x" << hex4(get_client()) << ": Reconnecting to routing manager.";
-    // inform host about its own registration state changes
-    host_->on_state(state_type_e::ST_DEREGISTERED);
     {
         std::scoped_lock lock{mutex_};
-        state_machine_->deregistered();
-        restart_sender(lock);
+        host_->on_state(state_type_e::ST_DEREGISTERED);
+        create_sender(lock);
     }
 }
 
@@ -1692,9 +1736,10 @@ void routing_manager_client::send_pong() const {
     std::scoped_lock lock{mutex_};
     if (auto state = state_machine_->state();
         is_value(state).any_of(routing_client_state_e::ST_REGISTERED, routing_client_state_e::ST_REGISTERING)) {
+        client_t const its_client = state_machine_->client();
         if (sender_) {
-            if (!sender_->send(protocol::create_pong_cmd(get_client()))) {
-                VSOMEIP_ERROR_P << "Failed to send PONG for client 0x" << hex4(get_client());
+            if (!sender_->send(protocol::create_pong_cmd(its_client))) {
+                VSOMEIP_ERROR_P << "Failed to send PONG for client 0x" << hex4(its_client);
             }
         } else {
             VSOMEIP_ERROR_P << "Failed due to a missing sender";
@@ -1713,7 +1758,7 @@ bool routing_manager_client::send_request_services(std::span<protocol::service_d
 
     // Caller holds mutex_
     if (sender_) {
-        if (!sender_->send(protocol::create_request_service_cmd(get_client(), _requests))) {
+        if (!sender_->send(protocol::create_request_service_cmd(state_machine_->client(), _requests))) {
             for (protocol::service_data const& request : _requests) {
                 VSOMEIP_ERROR_P << "Failed to send REQUEST_SERVICE for service " << request;
             }
@@ -1902,11 +1947,13 @@ void routing_manager_client::on_stop_offer_service(service_t _service, instance_
                  << static_cast<int>(_major) << "." << _minor << "] forwarded=" << std::boolalpha << _was_available;
 }
 
-bool routing_manager_client::send_pending_commands(
-        [[maybe_unused]] std::scoped_lock<std::mutex, std::mutex> const& _consumer_provider_lock) {
+bool routing_manager_client::send_pending_commands([[maybe_unused]] std::scoped_lock<std::mutex, std::mutex> const& _consumer_provider_lock,
+                                                   [[maybe_unused]] std::scoped_lock<std::mutex> const& _lock) {
     // The consumer and provider mutexes are held by the caller (via _consumer_provider_lock), so both pending
     // registration sets (and the requests) can be referenced via non-owning spans while the batch is serialized.
+    // mutex_ is held as well (via _lock), which is what makes the state machine and sender_ accesses below safe.
     // Order matters: provided events, offer services, request services, consumed events.
+    client_t const its_client = state_machine_->client();
     command_batch batch;
     // Registrations whose major is still unresolved belong to a service that is not offered (yet, or
     // any more) and are re-sent by the next offer_service() instead.
@@ -1914,16 +1961,16 @@ bool routing_manager_client::send_pending_commands(
     std::copy_if(provided_event_registrations_.begin(), provided_event_registrations_.end(), std::back_inserter(its_provided_registrations),
                  [](protocol::register_event_data const& _registration) { return !awaits_major(_registration); });
     if (!its_provided_registrations.empty()) {
-        batch.add(protocol::create_register_events_cmd(get_client(), its_provided_registrations));
+        batch.add(protocol::create_register_events_cmd(its_client, its_provided_registrations));
     }
     for (auto const& po : offered_services_.view()) {
-        batch.add(protocol::create_offer_service_cmd(get_client(), po));
+        batch.add(protocol::create_offer_service_cmd(its_client, po));
     }
     if (auto const its_requests = requests_.view(); !its_requests.empty()) {
-        batch.add(protocol::create_request_service_cmd(get_client(), its_requests));
+        batch.add(protocol::create_request_service_cmd(its_client, its_requests));
     }
     if (!consumed_event_registrations_.empty()) {
-        batch.add(protocol::create_register_events_cmd(get_client(), consumed_event_registrations_));
+        batch.add(protocol::create_register_events_cmd(its_client, consumed_event_registrations_));
     }
     if (batch.empty()) {
         return true;
@@ -1934,7 +1981,7 @@ bool routing_manager_client::send_pending_commands(
         return false;
     }
     if (!sender_->send(batch)) {
-        VSOMEIP_ERROR_P << "Failed to send the pending commands of client 0x" << hex4(get_client()) << ": "
+        VSOMEIP_ERROR_P << "Failed to send the pending commands of client 0x" << hex4(its_client) << ": "
                         << provided_event_registrations_.size() << " provided event(s), " << offered_services_.size() << " offer(s), "
                         << requests_.size() << " request(s), " << consumed_event_registrations_.size() << " consumed event(s)";
         return false;
@@ -1991,9 +2038,10 @@ void routing_manager_client::notify_remote_initially(service_t _service, instanc
         return;
     }
     if (std::scoped_lock its_sender_lock{mutex_}; sender_) {
+        client_t const its_client = state_machine_->client();
         for (auto const& event : find_provided_events_by_group(_service, _instance, _eventgroup, _lock)) {
             if (auto msg = event->get_current(); msg) {
-                if (!sender_->send(protocol::create_send_cmd(protocol::id_e::NOTIFY_ID, get_client(), msg, VSOMEIP_ROUTING_CLIENT))) {
+                if (!sender_->send(protocol::create_send_cmd(protocol::id_e::NOTIFY_ID, its_client, msg, VSOMEIP_ROUTING_CLIENT))) {
                     VSOMEIP_ERROR_P << "Failed to send the initial notification for [" << hex4(_service) << "." << hex4(_instance) << ":"
                                     << hex4(_eventgroup) << "." << hex4(event->get_event()) << "]";
                 }
@@ -2037,7 +2085,7 @@ void routing_manager_client::clear_remote_subscriber_count(service_t _service, i
     remote_subscriber_count_.erase({_service, _instance});
 }
 
-void routing_manager_client::create_placeholder_event_and_subscribe(service_t _service, instance_t _instance, eventgroup_t _eventgroup,
+bool routing_manager_client::create_placeholder_event_and_subscribe(service_t _service, instance_t _instance, eventgroup_t _eventgroup,
                                                                     event_t _notifier,
                                                                     const std::shared_ptr<debounce_filter_impl_t>& _filter,
                                                                     client_t _client,
@@ -2048,10 +2096,11 @@ void routing_manager_client::create_placeholder_event_and_subscribe(service_t _s
         // TODO this should be discouraged, because it means for any service we are offering,
         // a client can flood our memory with "unknown" events
         event = std::make_shared<provider_event>();
-        event->add_subscriber(_eventgroup, _client, _filter);
+        return event->add_subscriber(_eventgroup, _client, _filter);
     } else {
         VSOMEIP_WARNING_P << "service: [" << hex4(_service) << "." << hex4(_instance)
                           << "] not offered. Not caching subscription for client: 0x" << hex4(_client);
+        return false;
     }
 }
 
@@ -2134,6 +2183,7 @@ void routing_manager_client::cleanup_client(client_t _client, bool _due_to_error
                 VSOMEIP_INFO_P << "self 0x" << hex4(get_client()) << " handles shutdown. Not reconnecting to host 0x" << hex4(_client);
                 return;
             }
+            state_machine_->deregistered();
         }
         VSOMEIP_INFO_P << "self 0x" << hex4(get_client()) << " handles cleanup of host 0x" << hex4(_client) << ", will reconnect";
         reconnect();
@@ -2154,16 +2204,18 @@ void routing_manager_client::send_get_offered_services_info(client_t _client, of
 void routing_manager_client::resend_provided_event_registrations() {
     std::scoped_lock its_lock(provider_mutex_);
     std::scoped_lock inner_lock(mutex_);
+    client_t const its_client = state_machine_->client();
     for (protocol::register_event_data const& reg : provided_event_registrations_) {
         // As in send_pending_commands(): an unresolved major means the service is not offered yet.
         if (awaits_major(reg)) {
             continue;
         }
-        if (send_event_registrations(get_client(), std::span{&reg, 1}, inner_lock)) {
-            VSOMEIP_INFO << "REGISTER EVENT(" << hex4(get_client()) << "): [" << protocol::event_key{reg.service_key_, reg.event_}
-                         << ":is_provider=" << std::boolalpha << reg.is_provided_ << "]";
+        if (send_event_registrations(its_client, std::span{&reg, 1}, inner_lock)) {
+            VSOMEIP_INFO << "REGISTER EVENT(" << hex4(its_client) << "): [" << event_key{reg.service_key_, reg.event_}
+                         << ":is_provider=" << std::boolalpha << reg.is_provided_ << ":eventgroups={" << hex4_list(reg.eventgroups_)
+                         << "}]";
         } else {
-            VSOMEIP_ERROR_P << "Failed to resend the event registration [" << protocol::event_key{reg.service_key_, reg.event_}
+            VSOMEIP_ERROR_P << "Failed to resend the event registration [" << event_key{reg.service_key_, reg.event_}
                             << ":is_provider=" << std::boolalpha << reg.is_provided_ << "]";
         }
     }
@@ -2187,9 +2239,37 @@ void routing_manager_client::on_update_security_credentials(std::vector<std::pai
         get_policy_manager()->add_security_credentials(its_uid, its_gid, its_policy, get_client());
     }
 }
+
+bool routing_manager_client::apply_security_policy_update(protocol::update_security_policy_data const& _data, bool _is_internal) {
+    auto its_policy = std::make_shared<policy>();
+    const byte_t* ptr = _data.policy_.data();
+    auto size = static_cast<uint32_t>(_data.policy_.size());
+    if (size == 0 || !its_policy->deserialize(ptr, size)) {
+        VSOMEIP_ERROR << "vSomeIP Security: Policy deserialization failed: "
+                      << utility::dump(_data.policy_.data(), static_cast<uint32_t>(_data.policy_.size()));
+        return false;
+    }
+
+    uid_t its_uid;
+    gid_t its_gid;
+    if (!its_policy->get_uid_gid(its_uid, its_gid)) {
+        VSOMEIP_ERROR << "vSomeIP Security: Policy has no valid uid/gid!";
+        return false;
+    }
+
+    if (!_is_internal && !get_policy_manager()->is_policy_update_allowed(its_uid, its_policy)) {
+        VSOMEIP_ERROR << "vSomeIP Security: Update not allowed for uid " << its_uid;
+        return false;
+    }
+
+    get_policy_manager()->update_security_policy(its_uid, its_gid, its_policy);
+    return true;
+}
 #endif
 
-void routing_manager_client::on_client_assign_ack(const client_t& _client, bool _is_tcp) {
+void routing_manager_client::on_client_assign_ack(
+        const client_t& _client, const session_t _session, bool _is_tcp,
+        [[maybe_unused]] std::vector<protocol::update_security_policy_data> const& _requester_policy_updates) {
 
     if (_client == VSOMEIP_CLIENT_UNSET) {
         VSOMEIP_ERROR_P << "(" << host_->get_name() << ":" << hex4(_client) << ") Invalid clientID";
@@ -2197,6 +2277,16 @@ void routing_manager_client::on_client_assign_ack(const client_t& _client, bool 
     }
 
     host_->set_client(_client);
+    host_->set_session(_session);
+
+#ifndef VSOMEIP_DISABLE_SECURITY
+    // Bundled with the ack (rather than sent separately beforehand as UPDATE_SECURITY_POLICY_INT_ID)
+    // so the client's id is already assigned by the time it applies them. No response is sent back
+    // for these: this is the client's own initial state
+    for (auto const& its_update : _requester_policy_updates) {
+        apply_security_policy_update(its_update, true);
+    }
+#endif // !VSOMEIP_DISABLE_SECURITY
 
     {
         std::scoped_lock its_cp_lock{consumer_mutex_, provider_mutex_};
@@ -2209,7 +2299,7 @@ void routing_manager_client::on_client_assign_ack(const client_t& _client, bool 
                 VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << hex4(get_client())
                               << "isn't allowed to use the client endpoint due to credential check failed!";
                 state_machine_->deregistered();
-                restart_sender(its_lock);
+                sender_->request_cleanup(true);
                 return;
             }
 #endif
@@ -2239,7 +2329,7 @@ void routing_manager_client::on_client_assign_ack(const client_t& _client, bool 
                 (void)state_machine_->registered(_client); // can't fail as we checked the state above
                 VSOMEIP_INFO << "Application/Client " << hex4(get_client()) << " (" << host_->get_name() << ") is registered.";
                 host_->on_state(state_type_e::ST_REGISTERED);
-                if (!send_pending_commands(its_cp_lock)) {
+                if (!send_pending_commands(its_cp_lock, its_lock)) {
                     VSOMEIP_ERROR_P << ": Application/Client 0x" << hex4(get_client()) << " (" << host_->get_name()
                                     << ") could not send pending offers";
                 } else {
@@ -2249,10 +2339,12 @@ void routing_manager_client::on_client_assign_ack(const client_t& _client, bool 
                 }
             }
         }
+
+        // This code path will only be reached if there was an error in the registration
+        VSOMEIP_ERROR << "Application/Client " << hex4(get_client()) << " (" << host_->get_name()
+                      << ") failed to register, will reconnect.";
+        sender_->request_cleanup(true);
     }
-    // This code path will only be reached if there was an error in the registration
-    VSOMEIP_ERROR << "Application/Client " << hex4(get_client()) << " (" << host_->get_name() << ") failed to register, will reconnect.";
-    reconnect();
 }
 
 void routing_manager_client::clear_remote_subscriptions(std::scoped_lock<std::mutex> const& _provider_lock) {
@@ -2268,14 +2360,14 @@ void routing_manager_client::clear_remote_subscriptions(std::scoped_lock<std::mu
     remote_subscriber_count_.clear();
 }
 
-void routing_manager_client::restart_sender([[maybe_unused]] std::scoped_lock<std::mutex> const& _lock) {
+void routing_manager_client::create_sender([[maybe_unused]] std::scoped_lock<std::mutex> const& _lock) {
     if (sender_) {
-        sender_->stop(true);
-        sender_ = nullptr;
+        VSOMEIP_INFO_P << "A sender is already in place";
+        return;
     }
     if (sender_debounce_active_) {
         start_sender_after_debounce_ = true;
-        VSOMEIP_INFO_P << "The restart of the sender is debounced";
+        VSOMEIP_INFO_P << "The creation of the sender is debounced";
         return;
     }
     start_sender_after_debounce_ = false;
@@ -2308,11 +2400,11 @@ void routing_manager_client::restart_sender([[maybe_unused]] std::scoped_lock<st
     }
 }
 
-void routing_manager_client::debounce_restart_sender_done() {
+void routing_manager_client::debounce_create_sender_done() {
     std::scoped_lock lock(mutex_);
     sender_debounce_active_ = false;
     if (start_sender_after_debounce_) {
-        restart_sender(lock);
+        create_sender(lock);
     }
 }
 
@@ -2364,47 +2456,89 @@ void routing_manager_client::remove_local_consumer(client_t _client, bool _due_t
         for (auto const& [its_service, its_instance, its_major, its_minor, its_client] : removed) {
             // save the removed available services to re-request them from the router
             _requested_services.insert(protocol::service_data{
-                    .key_ = {.service_ = its_service, .instance_ = its_instance, .major_ = its_major}, .minor_version_ = its_minor});
+                    .key_ = {.service = its_service, .instance = its_instance, .major = its_major}, .minor_version_ = its_minor});
             on_stop_offer_service(its_service, its_instance, its_major, its_minor, true, its_lock);
         }
-        remove_consumer(_client, _due_to_error, its_lock);
+
+        VSOMEIP_INFO_P << "self 0x" << hex4(get_client_id()) << ", client 0x" << hex4(_client) << ", error " << _due_to_error;
+        if (auto const it = consumer_.find(_client); it != consumer_.end()) {
+            if (it->second.ep_) {
+                it->second.ep_->stop(_due_to_error);
+            }
+            consumer_.erase(it);
+            if (on_consumer_cleaned_) {
+                for (auto const& [_, data] : consumer_) {
+                    if (data.ep_) {
+                        return;
+                    }
+                }
+                // no endpoint remains (note that it would not suffice to check for emptiness, as we might have received routing_info
+                on_consumer_cleaned_.fire();
+                on_consumer_cleaned_ = {};
+            }
+        }
     }
 }
 
-void routing_manager_client::cleanup_consumer() {
-    std::scoped_lock lock(consumer_mutex_);
-    auto removed = available_services_.clear();
-    for (auto const& [service, instance, major, minor, client] : removed) {
-        on_stop_offer_service(service, instance, major, minor, true, lock);
+async::hook routing_manager_client::reconnect_request_cleanup_consumer() {
+    std::scoped_lock lock{consumer_mutex_};
+    if (on_consumer_cleaned_) {
+        VSOMEIP_INFO_P << "Reconnect called during the stop, reconnect will not run and stop will proceed.";
+        // Since the trigger already exists, it was created by stop.
+        // By returning an empty hook reconnect will not be able
+        // to attach a continuation and will do nothing
+        return {};
     }
+    on_consumer_cleaned_ = async::trigger(io_);
+    bool done{true};
     for (auto const& [client, data] : consumer_) {
         if (data.ep_) {
-            data.ep_->stop(true);
+            done = false;
+            data.ep_->request_cleanup(true);
         }
     }
-    consumer_.clear();
-    if (on_consumer_flushed_) {
-        on_consumer_flushed_.fire();
-        on_consumer_flushed_ = {};
+    // Return the hook attached to the new trigger so a continuation can be attached
+    auto ret = on_consumer_cleaned_.get_hook();
+    if (done) {
+        // Fire the trigger if the cleanup is already completed
+        // Still return an hook since a continuation can be attached by .then method
+        on_consumer_cleaned_.fire();
+        on_consumer_cleaned_ = {};
     }
+    return ret;
 }
 
-void routing_manager_client::clear_provider_endpoints([[maybe_unused]] std::scoped_lock<std::mutex> const& _provider_lock) {
+async::hook routing_manager_client::reconnect_request_cleanup_provider() {
+    std::scoped_lock lock{provider_mutex_};
+    if (on_provider_cleaned_) {
+        VSOMEIP_INFO_P << "Reconnect called during the stop, reconnect will not run and stop will proceed.";
+        // Since the trigger already exists, it was created by stop.
+        // By returning an empty hook reconnect will not be able
+        // to attach a continuation and will do nothing
+        return {};
+    }
+    // Reset the trigger
+    on_provider_cleaned_ = async::trigger(io_);
+    bool done{true};
     for (auto& [id, d] : provider_endpoints_) {
         if (d.active_) {
-            d.active_->stop(true);
-            d.active_ = nullptr;
-            bump_token(d.token_);
+            done = false;
+            d.active_->request_cleanup(true);
         }
         if (d.pending_) {
-            d.pending_->stop(true);
+            d.pending_->stop(true); // never registered a cleanup handler
             d.pending_ = nullptr;
         }
     }
-    if (on_provider_flushed_) {
-        on_provider_flushed_.fire();
-        on_provider_flushed_ = {};
+    // Return the hook attached to the new trigger so a continuation can be attached
+    auto ret = on_provider_cleaned_.get_hook();
+    if (done) {
+        // Fire the trigger if the cleanup is already completed
+        // Still return an hook since a continuation can be attached by .then method
+        on_provider_cleaned_.fire();
+        on_provider_cleaned_ = {};
     }
+    return ret;
 }
 
 void routing_manager_client::cleanup_subscriber(std::scoped_lock<std::mutex> const& _provider_lock) {
@@ -2514,7 +2648,7 @@ bool routing_manager_client::send_event(client_t _client, std::shared_ptr<messag
     if (_client != VSOMEIP_ROUTING_CLIENT) {
         if (auto its_target = find_provider_endpoint(_client, _provider_lock); its_target) {
             client_t const its_client = _message->get_client();
-            if (!its_target->send(protocol::create_send_cmd(protocol::id_e::SEND_ID, get_client(), _message, its_client), tc_)) {
+            if (!its_target->send(protocol::create_send_cmd(protocol::id_e::SEND_ID, get_registered_client(), _message, its_client), tc_)) {
                 VSOMEIP_ERROR_P << "Failed to send the event to client 0x" << hex4(_client) << " for [" << hex4(_message->get_service())
                                 << "." << hex4(_message->get_instance()) << "." << hex4(_message->get_method()) << "]";
                 return false;
@@ -2523,9 +2657,11 @@ bool routing_manager_client::send_event(client_t _client, std::shared_ptr<messag
         }
         its_command = protocol::id_e::NOTIFY_ONE_ID;
     }
-    client_t const its_ipc_target = (its_command == protocol::id_e::NOTIFY_ONE_ID) ? _client : get_client();
     if (std::scoped_lock sender_lock{mutex_}; sender_) {
-        if (!sender_->send(protocol::create_send_cmd(its_command, get_client(), _message, its_ipc_target), nullptr)) {
+        // Re-read under the lock: the registration may have been superseded since its_own_client was taken.
+        client_t const its_client = state_machine_->client();
+        client_t const its_ipc_target = (its_command == protocol::id_e::NOTIFY_ONE_ID) ? _client : its_client;
+        if (!sender_->send(protocol::create_send_cmd(its_command, its_client, _message, its_ipc_target), nullptr)) {
             VSOMEIP_ERROR_P << "Failed to send " << its_command << " to the router for target 0x" << hex4(its_ipc_target) << " and ["
                             << hex4(_message->get_service()) << "." << hex4(_message->get_instance()) << "." << hex4(_message->get_method())
                             << "]";
@@ -2590,13 +2726,15 @@ bool routing_manager_client::send(client_t _client, std::shared_ptr<message> _me
     if (!its_target) {
         std::scoped_lock lock{mutex_};
         if (sender_) {
-            return sender_->send(protocol::create_send_cmd(protocol::id_e::SEND_ID, get_client(), _message, get_client()), nullptr);
+            client_t const its_own_client = state_machine_->client();
+            return sender_->send(protocol::create_send_cmd(protocol::id_e::SEND_ID, its_own_client, _message, its_own_client), nullptr);
         } else {
             VSOMEIP_WARNING_P << "No connection to router. Message will be dropped: [" << hex4(its_service) << "." << hex4(its_instance)
                               << "." << hex4(_message->get_method()) << "]";
         }
     } else {
-        return its_target->send(protocol::create_send_cmd(protocol::id_e::SEND_ID, get_client(), _message, get_client()), tc_);
+        client_t const its_own_client = get_registered_client();
+        return its_target->send(protocol::create_send_cmd(protocol::id_e::SEND_ID, its_own_client, _message, its_own_client), tc_);
     }
     return false;
 }
@@ -2663,7 +2801,10 @@ void routing_manager_client::register_consumer_event(client_t _client, service_t
                 }
                 transfer_subscriptions_from_any_event = true;
             } else {
-                VSOMEIP_ERROR_P << ": Event registration update failed. Specified arguments do not match existing registration.";
+                VSOMEIP_ERROR_P << "Event registration update failed for client " << hex4(_client) << " [" << hex4(_service) << "."
+                                << hex4(_instance) << "." << hex4(_notifier)
+                                << "]: event type mismatch (registered=" << hex2(static_cast<uint8_t>(its_event->get_type()))
+                                << ", requested=" << hex2(static_cast<uint8_t>(_type)) << ")";
             }
         } else {
             // the found event was a placeholder for caching.
@@ -2792,18 +2933,26 @@ void routing_manager_client::register_provider_event(service_t _service, instanc
                         << "] registering events for [" << hex4(_service) << "." << hex4(_instance)
                         << "], after already offering the service is wrong behavior! Potentially missing major version on "
                            "following event messages";
-        event->set_version(service->key_.major_);
+        event->set_version(service->key_.major);
     }
 
     // Move over the subscribers (and their per-client debounce filters) that accumulated on the
     // placeholder while the event was not yet offered.
     if (placeholder) {
-        event->adopt_subscribers(*placeholder);
+        for (auto const& [eventgroup, clients] : event->adopt_subscribers(*placeholder)) {
+            for (auto const client : clients) {
+                // acknowledged while the event was unknown, but it is offered without this eventgroup: take it back
+                send_subscribe_nack(client, _service, _instance, eventgroup, _notifier, PENDING_SUBSCRIPTION_ID, _lock);
+                auto const ep = find_provider_endpoint(client, _lock);
+                auto const sec_client = ep ? ep->get_sec_client() : vsomeip_sec_client_t{};
+                host_->on_subscription(_service, _instance, eventgroup, client, &sec_client, ep ? ep->get_env() : "", false, [](bool) {});
+            }
+        }
     }
     if (auto any_event = find_provided_event(_service, _instance, ANY_EVENT, _lock); any_event) {
         for (eventgroup_t eventgroup : event->groups()) {
             for (auto subscriber : any_event->get_subscriber(eventgroup)) {
-                event->add_subscriber(eventgroup, subscriber, nullptr);
+                std::ignore = event->add_subscriber(eventgroup, subscriber, nullptr);
             }
         }
     }
@@ -2923,39 +3072,41 @@ void routing_manager_client::unsubscribe_base(client_t _client, service_t _servi
     }
 }
 
-void routing_manager_client::insert_subscription(service_t _service, instance_t _instance, eventgroup_t _eventgroup, event_t _event,
+bool routing_manager_client::insert_subscription(service_t _service, instance_t _instance, eventgroup_t _eventgroup, event_t _event,
                                                  const std::shared_ptr<debounce_filter_impl_t>& _filter, client_t _client,
                                                  std::scoped_lock<std::mutex> const& _lock) {
 
     if (_event != ANY_EVENT) { // subscribe to specific event
         auto its_event = find_provided_event(_service, _instance, _event, _lock);
         if (its_event) {
-            its_event->add_subscriber(_eventgroup, _client, _filter);
+            return its_event->add_subscriber(_eventgroup, _client, _filter);
         } else {
             VSOMEIP_WARNING_P << "(" << hex4(_client) << "): [" << hex4(_service) << "." << hex4(_instance) << "." << hex4(_eventgroup)
                               << "." << hex4(_event) << "] received subscription for unknown (unrequested /unoffered) event. Creating"
                               << " placeholder event holding subscription until event is requested/offered.";
-            create_placeholder_event_and_subscribe(_service, _instance, _eventgroup, _event, _filter, _client, _lock);
+            return create_placeholder_event_and_subscribe(_service, _instance, _eventgroup, _event, _filter, _client, _lock);
         }
     } else { // subscribe to all events of the eventgroup
         auto its_events = find_provided_events_by_group(_service, _instance, _eventgroup, _lock);
         if (!its_events.empty()) {
+            // only events that are part of the eventgroup are found, none of them can reject it
             for (auto const& event : its_events) {
-                event->add_subscriber(_eventgroup, _client, _filter);
+                std::ignore = event->add_subscriber(_eventgroup, _client, _filter);
             }
+            return true;
         } else {
             if (auto its_event = find_provided_event(_service, _instance, ANY_EVENT, _lock); its_event) {
                 // in case we already have a placeholder add the client to the placeholder for future subscriptions
-                its_event->add_subscriber(_eventgroup, _client, _filter);
                 VSOMEIP_WARNING_P << ":(" << hex4(_client) << "): [" << hex4(_service) << "." << hex4(_instance) << "." << hex4(_eventgroup)
                                   << "." << hex4(_event)
                                   << "] received subscription for unknown eventgroup. Adding the client of the placeholder";
+                return its_event->add_subscriber(_eventgroup, _client, _filter);
             } else {
                 VSOMEIP_WARNING_P << ":(" << hex4(_client) << "): [" << hex4(_service) << "." << hex4(_instance) << "." << hex4(_eventgroup)
                                   << "." << hex4(_event)
                                   << "] received subscription for unknown (unrequested /unoffered) eventgroup. Creating"
                                   << " placeholder event holding subscription until event is requested/offered.";
-                create_placeholder_event_and_subscribe(_service, _instance, _eventgroup, _event, _filter, _client, _lock);
+                return create_placeholder_event_and_subscribe(_service, _instance, _eventgroup, _event, _filter, _client, _lock);
             }
         }
     }
@@ -3007,12 +3158,14 @@ void routing_manager_client::notify_one(service_t _service, instance_t _instance
 void routing_manager_client::notify_one_current_value(client_t _client, service_t _service, instance_t _instance, eventgroup_t _eventgroup,
                                                       event_t _event, std::scoped_lock<std::mutex> const& _lock) {
     if (auto its_target = find_provider_endpoint(_client, _lock); its_target) {
+        client_t const its_own_client = get_registered_client();
         auto send = [&](auto const& event) {
             if (auto msg = event->get_current(); msg) {
                 msg->set_session(get_event_session());
-                if (!its_target->send(protocol::create_send_cmd(protocol::id_e::SEND_ID, get_client(), msg, _client), tc_)) {
-                    VSOMEIP_ERROR_P << "Failed to send the current value to client 0x" << hex4(_client) << " for [" << hex4(_service) << "."
-                                    << hex4(_instance) << "." << hex4(event->get_event()) << "]";
+                if (!its_target->send(protocol::create_send_cmd(protocol::id_e::SEND_ID, its_own_client, msg, _client), tc_)) {
+                    VSOMEIP_ERROR << VSOMEIP_LOG_PREFIX << "::notify_one_current_value: Failed to send the current value to client 0x"
+                                  << hex4(_client) << " for [" << hex4(_service) << "." << hex4(_instance) << "."
+                                  << hex4(event->get_event()) << "]";
                 }
             }
         };
@@ -3168,7 +3321,7 @@ bool routing_manager_client::is_requested(service_t _service, instance_t _instan
     // (service, instance), so contains() ignores the version fields. See local_service_table.hpp.
     // ANY_INSTANCE has to be probed separately; the RIE_ADD path in on_routing_info() does the same.
     for (const instance_t its_instance : {_instance, ANY_INSTANCE}) {
-        const protocol::service_data its_request{.key_ = {.service_ = _service, .instance_ = its_instance, .major_ = ANY_MAJOR},
+        const protocol::service_data its_request{.key_ = {.service = _service, .instance = its_instance, .major = ANY_MAJOR},
                                                  .minor_version_ = ANY_MINOR};
         if (requests_.contains(its_request) || requests_to_debounce_.contains(its_request)) {
             return true;
@@ -3180,19 +3333,19 @@ bool routing_manager_client::is_requested(service_t _service, instance_t _instan
 major_version_t routing_manager_client::find_offered_major(service_t _service, instance_t _instance,
                                                            std::scoped_lock<std::mutex> const&) const {
     auto const* its_offer = offered_services_.find({.key_ = {_service, _instance, ANY_MAJOR}, .minor_version_ = ANY_MINOR});
-    return its_offer ? its_offer->key_.major_ : ANY_MAJOR;
+    return its_offer ? its_offer->key_.major : ANY_MAJOR;
 }
 
 major_version_t routing_manager_client::find_requested_major(service_t _service, instance_t _instance,
                                                              std::scoped_lock<std::mutex> const&) const {
     for (const instance_t its_instance : {_instance, ANY_INSTANCE}) {
-        const protocol::service_data its_probe{.key_ = {.service_ = _service, .instance_ = its_instance, .major_ = ANY_MAJOR},
+        const protocol::service_data its_probe{.key_ = {.service = _service, .instance = its_instance, .major = ANY_MAJOR},
                                                .minor_version_ = ANY_MINOR};
         if (auto const* its_request = requests_.find(its_probe)) {
-            return its_request->key_.major_;
+            return its_request->key_.major;
         }
         if (auto const* its_request = requests_to_debounce_.find(its_probe)) {
-            return its_request->key_.major_;
+            return its_request->key_.major;
         }
     }
     return ANY_MAJOR;
@@ -3216,11 +3369,11 @@ routing_manager_client::stamp_provided_event_registrations(service_t _service, i
                                                            std::scoped_lock<std::mutex, std::mutex> const&) {
     std::vector<protocol::register_event_data> its_resolved;
     for (auto& its_registration : provided_event_registrations_) {
-        if (its_registration.service_key_.service_ != _service || its_registration.service_key_.instance_ != _instance
-            || its_registration.service_key_.major_ == _major) {
+        if (its_registration.service_key_.service != _service || its_registration.service_key_.instance != _instance
+            || its_registration.service_key_.major == _major) {
             continue;
         }
-        its_registration.service_key_.major_ = _major;
+        its_registration.service_key_.major = _major;
         its_resolved.push_back(its_registration);
     }
     return its_resolved;
@@ -3233,8 +3386,8 @@ routing_manager_client::release_consumed_event_registrations(service_t _service,
     // _instance == ANY_INSTANCE matches every pending instance of _service: a wildcard request covers
     // them all.
     auto const stays_pending = [_service, _instance](protocol::register_event_data const& _registration) {
-        return _registration.service_key_.service_ != _service
-                || (_instance != ANY_INSTANCE && _registration.service_key_.instance_ != _instance);
+        return _registration.service_key_.service != _service
+                || (_instance != ANY_INSTANCE && _registration.service_key_.instance != _instance);
     };
     // Filtered in place, keeps both orders, no temporary buffer.
     auto its_write = pending_consumed_event_registrations_.begin();
@@ -3246,7 +3399,7 @@ routing_manager_client::release_consumed_event_registrations(service_t _service,
             ++its_write;
             continue;
         }
-        it->service_key_.major_ = _major;
+        it->service_key_.major = _major;
         its_released.push_back(*it);
         consumed_event_registrations_.push_back(std::move(*it));
     }
@@ -3282,6 +3435,11 @@ client_t routing_manager_client::get_client() const {
     return host_->get_client();
 }
 
+client_t routing_manager_client::get_registered_client() const {
+    std::scoped_lock lock{mutex_};
+    return state_machine_->client();
+}
+
 void routing_manager_client::finish_shutdown() {
     {
         // By now all endpoints have been stopped
@@ -3299,6 +3457,10 @@ void routing_manager_client::finish_shutdown() {
         for (auto const& [service, instance, major, minor, client] : removed) {
             on_stop_offer_service(service, instance, major, minor, true, lock);
         }
+        // By now every consumer endpoint was removed through its cleanup handler, which erases only
+        // the entries it was invoked for. The ones that never got an endpoint (added upon receiving
+        // routing_info) are still around and must not survive into a subsequent start().
+        consumer_.clear();
     }
     if (status_logger_) {
         status_logger_->stop();
@@ -3317,24 +3479,6 @@ vsomeip_sec_client_t routing_manager_client::get_sec_client() const {
 bool routing_manager_client::is_available(service_t _service, instance_t _instance, major_version_t _major, minor_version_t _minor) const {
     std::scoped_lock its_lock{consumer_mutex_};
     return available_services_.has_available(_service, _instance, _major, _minor);
-}
-
-void routing_manager_client::register_availability_handler(service_t _service, instance_t _instance, major_version_t _major,
-                                                           minor_version_t _minor,
-                                                           const std::function<void(bool _is_available)>& _register_handler) {
-    std::scoped_lock its_lock{consumer_mutex_};
-    if (_service != ANY_SERVICE && _instance != ANY_INSTANCE) {
-        // Concrete service/instance: register the handler atomically against the current availability.
-        _register_handler(available_services_.has_available(_service, _instance, _major, _minor));
-    } else {
-        // Wildcards can't resolve to a single state: register as not-available, then replay every matching
-        // instance so the handler is invoked for each one currently available (all under consumer_mutex_).
-        _register_handler(false);
-        available_services_.for_each_available(_service, _instance, _major, _minor, [this](const local_offering_table::entry& e) {
-            host_->on_availability(e.service, e.instance, availability_state_e::AS_AVAILABLE, e.major, e.minor);
-            return true;
-        });
-    }
 }
 
 bool routing_manager_client::are_available(available_t& _available, service_t _service, instance_t _instance, major_version_t _major,
@@ -3427,31 +3571,64 @@ std::optional<vsomeip_sec_client_t> routing_manager_client::find_consumer_sec_cl
     return it == consumer_.end() ? std::nullopt : it->second.sec_client_;
 }
 
-void routing_manager_client::remove_consumer(client_t _client, bool _due_to_error,
-                                             [[maybe_unused]] std::scoped_lock<std::mutex> const& _consumer_lock) {
-    VSOMEIP_INFO_P << "self 0x" << hex4(get_client_id()) << ", client 0x" << hex4(_client) << ", error " << _due_to_error;
-    if (auto const it = consumer_.find(_client); it != consumer_.end()) {
-        if (it->second.ep_) {
-            it->second.ep_->stop(_due_to_error);
+async::hook routing_manager_client::flush_sender([[maybe_unused]] std::scoped_lock<std::mutex> const& _lock) {
+    // Takes the lock of the caller, so that stop() flushes the sender within the same critical
+    // section in which it deregistered
+    if (on_sender_stopped_) {
+        VSOMEIP_INFO_P << "Interrupting the reconnect process due to stop";
+    }
+    on_sender_stopped_ = async::trigger(io_);
+    auto ret = on_sender_stopped_.get_hook();
+    if (sender_) {
+        VSOMEIP_INFO_P << "starting to flush the sender";
+        sender_->start_flushing();
+    } else {
+        VSOMEIP_INFO_P << "sender already cleared";
+        on_sender_stopped_.fire();
+        on_sender_stopped_ = {};
+    }
+    // Flushing that takes longer than expected escalates to a cleanup of the sender, whose
+    // cleanup handler then still fires the trigger the returned hook waits on
+    auto when_stopped = ret.when_not_within(std::chrono::milliseconds(500), [weak_self = weak_from_this()] {
+        VSOMEIP_WARNING << "rmc::stop: sender was not flushed and stopped within time. Requesting its cleanup";
+        if (auto self = weak_self.lock(); self) {
+            std::scoped_lock lock{self->mutex_};
+            if (self->sender_) {
+                self->sender_->request_cleanup(true);
+            }
         }
-        consumer_.erase(it);
-        if (on_consumer_flushed_) {
-            for (auto const& [_, data] : consumer_) {
-                if (data.ep_) {
-                    return;
+    });
+    // No further routing info arrives once the sender is stopped. Drop the routing info for which no consumer endpoint
+    // was created, so that a racing subscribe or request can no longer create one once the consumer endpoints flush begins.
+    // The entries with an endpoint are kept.
+    return when_stopped.then([weak_self = weak_from_this()] {
+        if (auto self = weak_self.lock(); self) {
+            std::scoped_lock its_lock{self->consumer_mutex_};
+            for (auto it = self->consumer_.begin(); it != self->consumer_.end();) {
+                if (!it->second.ep_) {
+                    auto removed = self->available_services_.remove_all_for_client(it->first);
+                    for (auto const& [its_service, its_instance, its_major, its_minor, its_client] : removed) {
+                        self->on_stop_offer_service(its_service, its_instance, its_major, its_minor, true, its_lock);
+                    }
+                    it = self->consumer_.erase(it);
+                } else {
+                    ++it;
                 }
             }
-            // no endpoint remains (note that it would not suffice to check for emptiness, as we might have received routing_info
-            on_consumer_flushed_.fire();
-            on_consumer_flushed_ = {};
         }
-    }
+    });
 }
 
 async::hook routing_manager_client::flush_consumer() {
     std::scoped_lock its_lock{consumer_mutex_};
-    assert(!on_consumer_flushed_);
-    on_consumer_flushed_ = async::trigger(io_);
+    if (on_consumer_cleaned_) {
+        // Since this is only called by stop, even if a reconnect hook had attached a continuation,
+        // since the hook went out of scope (since reconnect finished),
+        // Resetting the trigger will delete the reconnect continuation
+        // and instead the stop one will run
+        VSOMEIP_WARNING_P << "Interrupting the reconnect in favor of stop";
+    }
+    on_consumer_cleaned_ = async::trigger(io_);
     bool done{true};
     for (auto const& [client, data] : consumer_) {
         if (data.ep_) {
@@ -3459,18 +3636,36 @@ async::hook routing_manager_client::flush_consumer() {
             data.ep_->start_flushing();
         }
     }
-    auto ret = on_consumer_flushed_.get_hook();
+    auto ret = on_consumer_cleaned_.get_hook();
     if (done) {
-        on_consumer_flushed_.fire();
-        on_consumer_flushed_ = {};
+        on_consumer_cleaned_.fire();
+        on_consumer_cleaned_ = {};
     }
-    return ret;
+    // Flushing that takes longer than expected escalates to a cleanup of the endpoints, whose
+    // cleanup handlers then still fire the trigger the returned hook waits on
+    return ret.when_not_within(std::chrono::milliseconds(500), [weak_self = weak_from_this()] {
+        VSOMEIP_WARNING << "rmc::stop: consumer endpoints were not flushed within time. Requesting their cleanup";
+        if (auto self = weak_self.lock(); self) {
+            std::scoped_lock lock{self->consumer_mutex_};
+            for (auto const& [client, data] : self->consumer_) {
+                if (data.ep_) {
+                    data.ep_->request_cleanup(true);
+                }
+            }
+        }
+    });
 }
 
 async::hook routing_manager_client::flush_provider() {
     std::scoped_lock its_lock{provider_mutex_};
-    assert(!on_provider_flushed_);
-    on_provider_flushed_ = async::trigger(io_);
+    if (on_provider_cleaned_) {
+        // Since this is only called by stop, even if a reconnect hook had attached a continuation,
+        // since the hook went out of scope (since reconnect finished),
+        // Resetting the trigger will delete the reconnect continuation
+        // and instead the stop one will run
+        VSOMEIP_WARNING_P << "Interrupting the reconnect in favor of stop";
+    }
+    on_provider_cleaned_ = async::trigger(io_);
     bool done{true};
     for (auto& [client, data] : provider_endpoints_) {
         if (data.active_) {
@@ -3482,12 +3677,24 @@ async::hook routing_manager_client::flush_provider() {
             data.pending_ = nullptr;
         }
     }
-    auto ret = on_provider_flushed_.get_hook();
+    auto ret = on_provider_cleaned_.get_hook();
     if (done) {
-        on_provider_flushed_.fire();
-        on_provider_flushed_ = {};
+        on_provider_cleaned_.fire();
+        on_provider_cleaned_ = {};
     }
-    return ret;
+    // Flushing that takes longer than expected escalates to a cleanup of the endpoints, whose
+    // cleanup handlers then still fire the trigger the returned hook waits on
+    return ret.when_not_within(std::chrono::milliseconds(500), [weak_self = weak_from_this()] {
+        VSOMEIP_WARNING << "rmc::stop: producer endpoints were not flushed and stopped within time. Requesting their cleanup";
+        if (auto self = weak_self.lock(); self) {
+            std::scoped_lock lock{self->provider_mutex_};
+            for (auto const& [client, data] : self->provider_endpoints_) {
+                if (data.active_) {
+                    data.active_->request_cleanup(true);
+                }
+            }
+        }
+    });
 }
 
 std::shared_ptr<policy_manager_impl> routing_manager_client::get_policy_manager() const {
@@ -3516,7 +3723,7 @@ void routing_manager_client::add_provider_endpoint(std::shared_ptr<local_endpoin
                 it->second.pending_->stop(true);
             }
             it->second.pending_ = _ep;
-            it->second.active_->trigger_error();
+            it->second.active_->request_cleanup(true);
             return;
         }
     }
@@ -3541,18 +3748,17 @@ void routing_manager_client::remove_provider_endpoint(client_t _client, bool _du
             it->second.pending_ = nullptr;
             // Passing the *current* provider_token_ (rather than ep's original capture-time token)
             // is safe: stop()/reconnect() both bump provider_token_ as their first step and only
-            // later clear pending_ (via flush_provider()/clear_provider_endpoints()), all while
+            // later clear pending_ (via flush_provider()/request_cleanup_provider()), all while
             // holding provider_mutex_. So if pending_ was still set here, no such bump-then-clear
             // cycle has completed since ep was queued - either none is in progress (nothing to
             // invalidate), or one is still ahead of us and will stop this endpoint once promoted.
             add_provider_endpoint(ep, provider_token_, _lock);
         }
     }
-    if (on_provider_flushed_) {
-        if (std::none_of(provider_endpoints_.begin(), provider_endpoints_.end(), [](auto const& _d) { return _d.second.active_; })) {
-            on_provider_flushed_.fire();
-            on_provider_flushed_ = {};
-        }
+    if (on_provider_cleaned_
+        && std::none_of(provider_endpoints_.begin(), provider_endpoints_.end(), [](auto const& _d) { return _d.second.active_; })) {
+        on_provider_cleaned_.fire();
+        on_provider_cleaned_ = {};
     }
 }
 std::shared_ptr<local_endpoint>

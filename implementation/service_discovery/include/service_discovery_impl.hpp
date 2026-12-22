@@ -19,6 +19,7 @@
 #include <boost/asio/steady_timer.hpp>
 
 #include "../../configuration/include/configuration.hpp"
+#include "../../endpoints/include/abstract_timer.hpp"
 #include "../../endpoints/include/endpoint_definition.hpp"
 #include "../../routing/include/types.hpp"
 #include "../../routing/include/remote_subscription.hpp"
@@ -71,13 +72,13 @@ public:
 
     void subscribe(service_t _service, instance_t _instance, eventgroup_t _eventgroup, major_version_t _major, ttl_t _ttl, client_t _client,
                    const std::shared_ptr<eventgroupinfo>& _info);
-    void unsubscribe(service_t _service, instance_t _instance, eventgroup_t _eventgroup, client_t _client);
-    void unsubscribe_all(service_t _service, instance_t _instance);
+    void unsubscribe(service_t _service, instance_t _instance, major_version_t _major, eventgroup_t _eventgroup, client_t _client);
+    void unsubscribe_all(service_t _service, instance_t _instance, major_version_t _major);
+    bool unsubscribe_all_if_expired(service_t _service, instance_t _instance, major_version_t _major,
+                                    const std::shared_ptr<boardnet_endpoint>& _expired_reliable,
+                                    const std::shared_ptr<boardnet_endpoint>& _expired_unreliable);
     void unsubscribe_all_on_suspend();
-    void remove_subscriptions(service_t _service, instance_t _instance);
     void reset_request_sent_counter(service_t _service, instance_t _instance, major_version_t _major);
-
-    bool send(bool _is_announcing);
 
     void on_message(const byte_t* _data, length_t _length, const boost::asio::ip::address& _sender, bool _is_multicast);
 
@@ -85,21 +86,17 @@ public:
 
     void start_offer_watchdog();
 
-    void on_endpoint_connected(service_t _service, instance_t _instance, const std::shared_ptr<boardnet_endpoint>& _endpoint);
+    void on_endpoint_connected(service_t _service, instance_t _instance, major_version_t _major,
+                               const std::shared_ptr<boardnet_endpoint>& _endpoint);
 
-    void offer_service(const std::shared_ptr<serviceinfo>& _info);
-    /**
-     * @brief Stop offering the service described by `_info` and send a StopOffer if required
-     *
-     * Does *NOT* send a StopOffer if we are already `stop()`ed (aka suspended)
-     */
-    void stop_offer_service(const std::shared_ptr<serviceinfo>& _info);
-    bool send_collected_stop_offers(const std::vector<std::shared_ptr<serviceinfo>>& _infos);
+    void offer_service(const std::shared_ptr<serviceinfo>& _info) override;
+    void stop_offer_service(const std::shared_ptr<serviceinfo>& _info) override;
+    bool send_collected_stop_offers(const std::vector<std::shared_ptr<serviceinfo>>& _infos) override;
 
-    void update_remote_subscription(const std::shared_ptr<remote_subscription>& _subscription);
+    void update_remote_subscription(const std::shared_ptr<remote_subscription>& _subscription) override;
 
-    void register_sd_acceptance_handler(const sd_acceptance_handler_t& _handler);
-    void register_reboot_notification_handler(const reboot_notification_handler_t& _handler);
+    void register_sd_acceptance_handler(const sd_acceptance_handler_t& _handler) override;
+    void register_reboot_notification_handler(const reboot_notification_handler_t& _handler) override;
 
     void remove_remote_offer_type_by_ip(const boost::asio::ip::address& _address, uint16_t _port, bool _reliable) override;
 
@@ -113,7 +110,8 @@ private:
                                    session_t& _missing_session);
 
     void insert_find_entries(std::vector<std::shared_ptr<message_impl>>& _messages, const requests_t& _requests);
-    void insert_offer_entries(std::vector<std::shared_ptr<message_impl>>& _messages, const services_t& _services, bool _ignore_phase);
+    void insert_offer_entries(std::vector<std::shared_ptr<message_impl>>& _messages, const versioned_services_t& _services,
+                              bool _ignore_phase);
     void insert_offer_service(std::vector<std::shared_ptr<message_impl>>& _messages, const std::shared_ptr<const serviceinfo>& _info);
 
     entry_data_t create_eventgroup_entry(service_t _service, instance_t _instance, eventgroup_t _eventgroup,
@@ -124,10 +122,6 @@ private:
     void insert_subscription_ack(const std::shared_ptr<remote_subscription_ack>& _acknowledgement,
                                  const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl,
                                  const std::shared_ptr<endpoint_definition>& _target, const std::set<client_t>& _clients);
-
-    void insert_subscription_ack_unlocked(const std::shared_ptr<remote_subscription_ack>& _acknowledgement,
-                                          const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl,
-                                          const std::shared_ptr<endpoint_definition>& _target, const std::set<client_t>& _clients);
 
     struct sd_acceptance_state_t {
         bool sd_acceptance_required_;
@@ -164,16 +158,14 @@ private:
                                             ttl_t _ttl, uint8_t _counter, const std::set<client_t>& _clients,
                                             const boost::asio::ip::address& _sender, const boost::asio::ip::address& _address,
                                             uint16_t _port);
-    void handle_eventgroup_subscription_nack(service_t _service, instance_t _instance, eventgroup_t _eventgroup, uint8_t _counter,
-                                             const std::set<client_t>& _clients);
+    void handle_eventgroup_subscription_nack(service_t _service, instance_t _instance, eventgroup_t _eventgroup, major_version_t _major);
 
     bool send(const std::vector<std::shared_ptr<message_impl>>& _messages);
     bool serialize_and_send(const std::vector<std::shared_ptr<message_impl>>& _messages, const boost::asio::ip::address& _address);
     bool serialize_and_send(const std::shared_ptr<message_impl>& _message, const boost::asio::ip::address& _address);
 
-    void update_acknowledgement(const std::shared_ptr<remote_subscription_ack>& _acknowledgement);
-
-    bool is_tcp_connected(service_t _service, instance_t _instance, const std::shared_ptr<endpoint_definition>& its_endpoint);
+    bool is_tcp_connected(service_t _service, instance_t _instance, major_version_t _major,
+                          const std::shared_ptr<endpoint_definition>& its_endpoint);
 
     void start_ttl_timer(int _shift = 0);
     void stop_ttl_timer();
@@ -184,9 +176,10 @@ private:
     void start_subscription_expiration_timer_unlocked();
     void stop_subscription_expiration_timer();
     void stop_subscription_expiration_timer_unlocked();
+    void refresh_subscription_expiration_timer();
     void expire_subscriptions(const boost::system::error_code& _error);
 
-    bool check_ipv4_address(const boost::asio::ip::address& its_address) const;
+    bool check_ipv4_address(const boost::asio::ip::address& its_address, const boost::asio::ip::address& _sender) const;
 
     bool check_static_header_fields(const std::shared_ptr<const message>& _message, const boost::asio::ip::address& _sender) const;
     bool check_layer_four_protocol(const std::shared_ptr<const ip_option_impl>& _ip_option) const;
@@ -244,13 +237,16 @@ private:
     bool is_subscribed(const std::shared_ptr<eventgroupentry_impl>& _entry, const message_impl::options_t& _options) const;
 
     configuration::ttl_factor_t get_ttl_factor(service_t _service, instance_t _instance, const configuration::ttl_map_t& _ttl_map) const;
-    void on_last_msg_received_timer_expired(const boost::system::error_code& _error);
-    void start_last_msg_received_timer();
-    void stop_last_msg_received_timer();
 
     reliability_type_e get_remote_offer_type(service_t _service, instance_t _instance) const;
-    reliability_type_e get_remote_offer_type(const std::shared_ptr<subscription>& _subscription) const;
 
+    entry_data_t create_expired_stop_subscribe_entry(service_t _service, instance_t _instance, eventgroup_t _eventgroup,
+                                                     const std::shared_ptr<subscription>& _subscription,
+                                                     const std::shared_ptr<boardnet_endpoint>& _expired_reliable,
+                                                     const std::shared_ptr<boardnet_endpoint>& _expired_unreliable);
+
+    void update_eventgroup_reliability(service_t _service, instance_t _instance, major_version_t _major, reliability_type_e _offer_type,
+                                       const std::string& _service_address);
     bool update_remote_offer_type(service_t _service, instance_t _instance, reliability_type_e _offer_type,
                                   const boost::asio::ip::address& _reliable_address, uint16_t _reliable_port,
                                   const boost::asio::ip::address& _unreliable_address, uint16_t _unreliable_port,
@@ -313,7 +309,8 @@ private:
 
     requests_t requested_;
     std::mutex requested_mutex_;
-    service_instance_map<std::map<eventgroup_t, std::shared_ptr<subscription>>> subscribed_;
+    // Keyed including the major: two majors of the same (service, instance) subscribe independently.
+    versioned_service_instance_map<std::map<eventgroup_t, std::shared_ptr<subscription>>> subscribed_;
     std::recursive_mutex subscribed_mutex_;
 
     std::mutex serialize_mutex_;
@@ -333,7 +330,7 @@ private:
 
     // TTL handling for subscriptions done by other hosts
     std::mutex subscription_expiration_timer_mutex_;
-    boost::asio::steady_timer subscription_expiration_timer_;
+    std::unique_ptr<abstract_timer> subscription_expiration_timer_;
     std::chrono::steady_clock::time_point next_subscription_expiration_;
 
     // RNG + SD parameters
@@ -346,7 +343,7 @@ private:
     boost::asio::steady_timer offer_debounce_timer_;
     // this map is used to collect offers while for offer debouncing
     std::mutex collected_offers_mutex_;
-    services_t collected_offers_;
+    versioned_services_t collected_offers_;
 
     // interval between debounces during the initial debounce phase of the finds
     std::chrono::milliseconds find_initial_debounce_time_;
@@ -358,7 +355,7 @@ private:
 
     // this map contains the offers and their timers currently in repetition phase
     std::mutex repetition_phase_timers_mutex_;
-    std::map<std::shared_ptr<boost::asio::steady_timer>, services_t> repetition_phase_timers_;
+    std::map<std::shared_ptr<boost::asio::steady_timer>, versioned_services_t> repetition_phase_timers_;
 
     // this map contains the finds and their timers currently in repetition phase
     std::mutex find_repetition_phase_timers_mutex_;
@@ -371,18 +368,13 @@ private:
 
     std::string sd_multicast_;
 
+    // used within `on_message` because someone was lazy to pass it "down the stack"
     boost::asio::ip::address current_remote_address_;
 
-    std::mutex pending_remote_subscriptions_mutex_;
     std::map<std::shared_ptr<remote_subscription>, std::shared_ptr<remote_subscription_ack>> pending_remote_subscriptions_;
 
     configuration::ttl_map_t ttl_factor_offers_;
     configuration::ttl_map_t ttl_factor_subscriptions_;
-
-    std::mutex last_msg_received_timer_mutex_;
-    bool must_start_last_msg_received_timer_;
-    boost::asio::steady_timer last_msg_received_timer_;
-    std::chrono::milliseconds last_msg_received_timer_timeout_;
 
     mutable std::mutex remote_offer_types_mutex_;
     std::map<std::pair<service_t, instance_t>, reliability_type_e> remote_offer_types_;
@@ -411,7 +403,6 @@ private:
     sd_acceptance_handler_t sd_acceptance_handler_;
 
     std::mutex offer_mutex_;
-    std::mutex check_ttl_mutex_;
 
     boost::asio::steady_timer suspend_stop_offer_watchdog_;
     std::mutex suspend_stop_offer_mutex_;
@@ -427,7 +418,7 @@ private:
     std::atomic<uint32_t> offer_entries_sent_;
     std::atomic<uint32_t> offer_entries_sent_after_last_resume_;
 
-    std::atomic<std::chrono::steady_clock::time_point> last_multicast_processed_;
+    std::chrono::steady_clock::time_point last_multicast_processed_;
 
     // Tracks from which network hosts we have received messages.
     observer observed_hosts_;

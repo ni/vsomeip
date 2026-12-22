@@ -116,6 +116,7 @@ public:
     client_t get_client() const;
     void set_client(const client_t& _client);
     session_t get_session(bool _is_request);
+    void set_session(session_t _session) override;
     vsomeip_sec_client_t get_sec_client() const;
     uid_t get_sec_client_uid() const;
     void set_sec_client_port(port_t _port);
@@ -130,7 +131,6 @@ public:
     void on_state(state_type_e _state);
     void on_availability(service_t _service, instance_t _instance, availability_state_e _state, major_version_t _major,
                          minor_version_t _minor);
-    void reset_availability_state(service_t _service, instance_t _instance, major_version_t _major, minor_version_t _minor);
     void on_message(std::shared_ptr<message>&& _message);
     void on_subscription(service_t _service, instance_t _instance, eventgroup_t _eventgroup, client_t _client,
                          const vsomeip_sec_client_t* _sec_client, const std::string& _env, bool _subscribed,
@@ -196,7 +196,7 @@ public:
 
 private:
     using members_key_t = uint64_t;
-    using members_t = std::unordered_map<members_key_t, std::deque<message_handler_t>>;
+    using message_callbacks_t = std::unordered_map<members_key_t, std::deque<message_handler_t>>;
 
     static members_key_t to_members_key(service_t _service, instance_t _instance, method_t _method) {
         return (static_cast<members_key_t>(_service) << 0) | (static_cast<members_key_t>(_instance) << 16)
@@ -269,8 +269,10 @@ private:
     void register_availability_handler_internal(service_t _service, instance_t _instance, const availability_state_handler_t& _handler,
                                                 major_version_t _major, minor_version_t _minor);
     // NOTE: must only be called under the routing_manager_client's consumer_mutex_.
+    // `_is_available` applies to a concrete registration, `_replay` to a wildcard one; only one is meaningful.
     void register_availability_handler_unlocked(service_t _service, instance_t _instance, const availability_state_handler_t& _handler,
-                                                major_version_t _major, minor_version_t _minor, bool _is_available);
+                                                major_version_t _major, minor_version_t _minor, bool _is_available,
+                                                const available_t& _replay);
 
     // Emit an error log that "_what" (e.g. "Subscription handler") is being registered too late, i.e.
     // after the related service was already offered/requested or the eventgroup subscribed to.
@@ -317,14 +319,6 @@ private:
     bool determine_routing_host();
 
     const std::deque<message_handler_t>& find_handlers(service_t _service, instance_t _instance, method_t _method) const;
-
-    using availability_state_t =
-            std::map<service_t, std::map<instance_t, std::map<major_version_t, std::map<minor_version_t, availability_state_e>>>>;
-
-    availability_state_e get_availability_state(const availability_state_t& _availability_state, service_t _service, instance_t _instance,
-                                                major_version_t _major, minor_version_t _minor) const;
-    void set_availability_state(availability_state_t& _availability_state, service_t _service, instance_t _instance, major_version_t _major,
-                                minor_version_t _minor, availability_state_e _state) const;
 
     //
     // Attributes
@@ -375,24 +369,24 @@ private:
     std::mutex offered_services_handler_mutex_;
     offered_services_handler_t offered_services_handler_;
 
-    // Method/Event (=Member) handlers
-    members_t members_;
-    mutable std::mutex members_mutex_;
+    // Message handlers, per member (service/instance/method)
+    message_callbacks_t message_callbacks_;
+    mutable std::mutex message_callbacks_mutex_;
 
-    // Availability handlers
-    using stateful_availability_t = std::pair<availability_state_handler_t, availability_state_t>;
-    using availability_major_minor_t = std::map<major_version_t, std::map<minor_version_t, stateful_availability_t>>;
-    service_instance_map<availability_major_minor_t> availability_;
-    mutable std::mutex availability_mutex_;
+    // Availability handlers, per service/instance/version
+    using availability_major_minor_t = std::map<major_version_t, std::map<minor_version_t, availability_state_handler_t>>;
+    service_instance_map<availability_major_minor_t> availability_callbacks_;
+    mutable std::mutex availability_callbacks_mutex_;
 
-    // Subscription handlers
-    service_instance_map<std::map<eventgroup_t, std::pair<subscription_handler_sec_t, async_subscription_handler_sec_t>>> subscription_;
-    mutable std::mutex subscription_mutex_;
+    // Subscription handlers, per service/instance/eventgroup
+    service_instance_map<std::map<eventgroup_t, std::pair<subscription_handler_sec_t, async_subscription_handler_sec_t>>>
+            subscription_callbacks_;
+    mutable std::mutex subscription_callbacks_mutex_;
 
-    // Handlers
+    // Dispatch queue and the ordering of the handlers pending on a running one
     mutable std::deque<std::shared_ptr<sync_handler>> handlers_;
-    service_instance_map<std::deque<std::shared_ptr<sync_handler>>> availability_handlers_;
-    std::map<client_t, std::deque<std::shared_ptr<sync_handler>>> subscription_handlers_;
+    service_instance_map<std::deque<std::shared_ptr<sync_handler>>> availability_dispatch_order_;
+    std::map<client_t, std::deque<std::shared_ptr<sync_handler>>> subscription_dispatch_order_;
     mutable std::mutex handlers_mutex_;
 
     // Dispatching

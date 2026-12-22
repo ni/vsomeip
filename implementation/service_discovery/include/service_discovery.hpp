@@ -35,12 +35,15 @@ public:
 
     virtual void subscribe(service_t _service, instance_t _instance, eventgroup_t _eventgroup, major_version_t _major, ttl_t _ttl,
                            client_t _client, const std::shared_ptr<eventgroupinfo>& _info) = 0;
-    virtual void unsubscribe(service_t _service, instance_t _instance, eventgroup_t _eventgroup, client_t _client) = 0;
-    virtual void unsubscribe_all(service_t _service, instance_t _instance) = 0;
+    virtual void unsubscribe(service_t _service, instance_t _instance, major_version_t _major, eventgroup_t _eventgroup,
+                             client_t _client) = 0;
+    virtual void unsubscribe_all(service_t _service, instance_t _instance, major_version_t _major) = 0;
+    /// Like unsubscribe_all(), for a service whose routing info expired
+    virtual bool unsubscribe_all_if_expired(service_t _service, instance_t _instance, major_version_t _major,
+                                            const std::shared_ptr<boardnet_endpoint>& _expired_reliable,
+                                            const std::shared_ptr<boardnet_endpoint>& _expired_unreliable) = 0;
     virtual void unsubscribe_all_on_suspend() = 0;
     virtual void reset_request_sent_counter(service_t _service, instance_t _instance, major_version_t _major) = 0;
-
-    virtual bool send(bool _is_announcing) = 0;
 
     virtual void on_message(const byte_t* _data, length_t _length, const boost::asio::ip::address& _sender, bool _is_multicast) = 0;
 
@@ -49,12 +52,24 @@ public:
 
     virtual void start_offer_watchdog() = 0;
 
-    virtual void on_endpoint_connected(service_t _service, instance_t _instance, const std::shared_ptr<boardnet_endpoint>& _endpoint) = 0;
+    virtual void on_endpoint_connected(service_t _service, instance_t _instance, major_version_t _major,
+                                       const std::shared_ptr<boardnet_endpoint>& _endpoint) = 0;
 
     virtual void offer_service(const std::shared_ptr<serviceinfo>& _info) = 0;
+
+    /**
+     * @brief Stop offering the service described by `_info` and send a StopOffer if required
+     *
+     * Does *NOT* send a StopOffer if we are already `stop()`ed (aka suspended)
+     */
     virtual void stop_offer_service(const std::shared_ptr<serviceinfo>& _info) = 0;
     virtual bool send_collected_stop_offers(const std::vector<std::shared_ptr<serviceinfo>>& _infos) = 0;
 
+    /**
+     * @brief Updates remote subscription state, invoked when local application accepts/rejects subscription
+     *
+     * Which of course, should lead to a SUB ACK/NACK
+     */
     virtual void update_remote_subscription(const std::shared_ptr<remote_subscription>& _subscription) = 0;
 
     virtual void register_sd_acceptance_handler(const sd_acceptance_handler_t& _handler) = 0;

@@ -104,7 +104,7 @@ void local_endpoint::start(uint32_t _lc_token) {
                 std::unique_lock inner_lock{mutex_};
                 // ensure that we weren't stopped in between
                 if (state_ != state_e::CONNECTED) {
-                    VSOMEIP_INFO_P << "post: Not starting to process due to state: " << status_unlock();
+                    VSOMEIP_INFO << VSOMEIP_LOG_PREFIX << "::start(post): Not starting to process due to state: " << status_unlock();
                     return;
                 }
                 if (!process(0, inner_lock)) {
@@ -130,41 +130,38 @@ void local_endpoint::escalate() {
     escalate_internal(lock);
 }
 
-void local_endpoint::escalate_internal(std::unique_lock<std::mutex>& _lock) {
+void local_endpoint::escalate_internal(std::unique_lock<std::mutex>& _lock, bool _due_to_error) {
     if (is_value(state_).any_of(state_e::FAILED, state_e::STOPPED)) {
         return;
     }
     set_state_unlocked(state_e::FAILED);
 
-    // Note:
-    // There are two competing problems:
-    // 1. We should avoid locking any mutex when invoking the error handler,
-    //    as this has the potential of a lock inversion
-    // 2. The error handler needs to be called asap, to avoid cleaning up a "wrong"
-    //    endpoint, because the current error handlers are not guaranteed to identify this
-    //    endpoint uniquely, but only by the client identifier.
-    //
-    // While "1." can not be avoided, "2." is accidental complexity imposed on this class.
-    // In the future "2." should be rethought allowing to call "post"
-    // here. This would greatly ease reasoning about locking the class mutex, across
-    // functions.
-    cleanup_handler_t h = std::move(cleanup_handler_); // allowed to be invoked only once anyhow
-    if (h) {
-        _lock.unlock();
-        h(true);
-        _lock.lock();
+    // The handler must not be invoked with mutex_ held: it calls back into its owner, which locks in
+    // the opposite order. It must also not run concurrently with a dispatch this endpoint is
+    // driving, so while one is in flight it is parked for process() to drain as soon as on_message()
+    // returns - which also covers escalating from within that very dispatch.
+    if (!cleanup_handler_) {
+        return;
     }
+    if (dispatching_) {
+        pending_cleanup_due_to_error_ = _due_to_error;
+        return;
+    }
+    cleanup_handler_t h = std::move(cleanup_handler_);
+    _lock.unlock();
+    h(_due_to_error);
+    _lock.lock();
 }
 
 bool local_endpoint::send(byte_t const* _data, uint32_t _size) {
     std::scoped_lock const lock{mutex_};
     if (is_flushing_) {
-        VSOMEIP_WARNING_P << "Dropping message type: " << protocol::read_command_id(_data, _size) << " and size: " << _size
+        VSOMEIP_WARNING_P << "Dropping message " << protocol::read_command_header(_data, _size) << " and size: " << _size
                           << ", due to the current state: " << status_unlock();
         return false;
     }
     if (std::numeric_limits<size_t>::max() - _size < send_queue_.size()) {
-        VSOMEIP_ERROR_P << "Dropping message type: " << protocol::read_command_id(_data, _size) << " and size: " << _size
+        VSOMEIP_ERROR_P << "Dropping message " << protocol::read_command_header(_data, _size) << " and size: " << _size
                         << ", to avoid buffer overflow, " << status_unlock();
         return false;
     }
@@ -176,12 +173,12 @@ bool local_endpoint::send(byte_t const* _data, uint32_t _size) {
     // 2. send_queue_.size() starts with 0 -> queue_limit_ is not smaller then send_queue_.size() after n = 0
     // 1. + 2. => the next line can never cause trouble
     if (queue_limit_ != QUEUE_SIZE_UNLIMITED && queue_limit_ - send_queue_.size() < _size) {
-        VSOMEIP_ERROR_P << "Dropping message of type: " << protocol::read_command_id(_data, _size) << ", because the queue limit ("
+        VSOMEIP_ERROR_P << "Dropping message " << protocol::read_command_header(_data, _size) << ", because the queue limit ("
                         << queue_limit_ << ") would be exceeded with the message size: " << _size << ", " << status_unlock();
         return false;
     }
     if (max_message_size_ < _size) {
-        VSOMEIP_ERROR_P << "Dropping message of type: " << protocol::read_command_id(_data, _size) << " because the message size (" << _size
+        VSOMEIP_ERROR_P << "Dropping message " << protocol::read_command_header(_data, _size) << " because the message size (" << _size
                         << ") exceeded the limit (" << max_message_size_ << "), " << status_unlock();
         return false;
     }
@@ -194,25 +191,24 @@ template<typename T>
 bool local_endpoint::send(T const& _in, [[maybe_unused]] std::shared_ptr<trace::connector_impl> const& _tc) {
     std::scoped_lock const lock{mutex_};
     auto const wire_size = protocol::wire_size(_in);
-    auto const id = _in.header_.id_;
 
     if (is_flushing_) {
-        VSOMEIP_WARNING_P << "Dropping message type: " << id << " and size: " << wire_size
+        VSOMEIP_WARNING_P << "Dropping message " << _in.header_ << " and size: " << wire_size
                           << ", due to the current state: " << status_unlock();
         return false;
     }
     if (std::numeric_limits<size_t>::max() - wire_size < send_queue_.size()) {
-        VSOMEIP_ERROR_P << "Dropping message type: " << id << " and size: " << wire_size
+        VSOMEIP_ERROR_P << "Dropping message " << _in.header_ << " and size: " << wire_size
                         << ", to avoid buffer overflow, state: " << status_unlock();
         return false;
     }
     if (queue_limit_ != QUEUE_SIZE_UNLIMITED && queue_limit_ - send_queue_.size() < wire_size) {
-        VSOMEIP_ERROR_P << "Dropping message of type: " << id << ", because the queue limit (" << queue_limit_
+        VSOMEIP_ERROR_P << "Dropping message " << _in.header_ << ", because the queue limit (" << queue_limit_
                         << ") would be exceeded with the message size: " << wire_size << ", state: " << status_unlock();
         return false;
     }
     if (max_message_size_ < wire_size) {
-        VSOMEIP_ERROR_P << "Dropping message of type: " << id << " because the message size (" << wire_size << ") exceeded the limit ("
+        VSOMEIP_ERROR_P << "Dropping message " << _in.header_ << " because the message size (" << wire_size << ") exceeded the limit ("
                         << max_message_size_ << "), state: " << status_unlock();
         return false;
     }
@@ -307,6 +303,10 @@ void local_endpoint::stop_internal(std::unique_lock<std::mutex>& lock, bool _due
     if (state_ == state_e::STOPPED) {
         return;
     }
+    assert(!cleanup_handler_);
+    if (cleanup_handler_) {
+        VSOMEIP_ERROR_P << "Local endpoint was stopped outside its cleanup handler";
+    }
     if (connect_debounce_) {
         connect_debounce_->stop();
     }
@@ -382,7 +382,14 @@ void local_endpoint::send_buffer_unlock() {
                 // so that we will then close the socket due to our internal error anyhow
                 // -> there should be no error-handling race by moving the cleanup_handler out
                 // (and thereby guaranteeing that the cleanup code of this endpoint is executed exactly once)
-                boost::asio::post(io_, [handler = std::move(cleanup_handler_)] { handler(false); });
+                if (dispatching_) {
+                    // Same ordering as an escalation: send_cbk can complete the drain on one io
+                    // thread while another is still inside on_message(), so hand the cleanup to
+                    // process() rather than letting the two run against each other.
+                    pending_cleanup_due_to_error_ = false;
+                } else {
+                    boost::asio::post(io_, [handler = std::move(cleanup_handler_)] { handler(false); });
+                }
             }
         }
         return;
@@ -429,7 +436,8 @@ void local_endpoint::connect_cbk(boost::system::error_code const& _ec) {
             // connecting late to a client id that has meanwhile been re-used by a different
             // process. Either way the peer is not the one we were told about, so the connection
             // must not be used.
-            if (expected_sec_client_ && expected_sec_client_->user != peer_data_.sec_client_.user) {
+            if (auto const its_configuration = configuration_.lock(); its_configuration && its_configuration->is_security_enabled()
+                && expected_sec_client_ && expected_sec_client_->user != peer_data_.sec_client_.user) {
                 VSOMEIP_WARNING_P << "vSomeIP Security: local connection to client 0x" << hex4(peer_data_.id_)
                                   << " has uid=" << peer_data_.sec_client_.user << " instead of the reported " << expected_sec_client_->user
                                   << " (client id re-used?)";
@@ -520,6 +528,27 @@ void local_endpoint::send_cbk(boost::system::error_code const& _ec, [[maybe_unus
         return false;
     }
 
+    auto const check_stop_processing = [this]() {
+        if (is_value(state_).any_of(state_e::FAILED, state_e::STOPPED)) {
+            VSOMEIP_WARNING_P << "Stopping message processing, endpoint is terminated. Dropping any remaining buffered data, "
+                              << status_unlock();
+            return std::optional<bool>{false};
+        }
+        if (is_flushing_) {
+            VSOMEIP_WARNING_P << "Stopping message processing, endpoint is flushing. Dropping any remaining buffered data, "
+                              << status_unlock();
+            if (partial_message_timebox_) {
+                partial_message_timebox_->stop();
+            }
+            return std::optional<bool>{true};
+        }
+        return std::optional<bool>{};
+    };
+
+    if (auto const its_stop = check_stop_processing(); its_stop.has_value()) {
+        return its_stop.value();
+    }
+
     // avoid checking every incoming messages, if a client id was already received
     if (own_ == VSOMEIP_CLIENT_UNSET) {
         while (receive_buffer_->next_message(result)) {
@@ -541,17 +570,44 @@ void local_endpoint::send_cbk(boost::system::error_code const& _ec, [[maybe_unus
                     }
                 }
             }
+            dispatching_ = true;
             _lock.unlock(); // fine to unlock, because the caller needs to return, before we would schedule another read
             routing->on_message(result.message_data_, result.message_size_, peer_data_);
             _lock.lock(); // because next_message changes internal state -> lock
+            dispatching_ = false;
+            if (cleanup_handler_ && pending_cleanup_due_to_error_.has_value()) {
+                cleanup_handler_t its_handler = std::move(cleanup_handler_);
+                bool const its_due_to_error = pending_cleanup_due_to_error_.value();
+                pending_cleanup_due_to_error_.reset();
+                _lock.unlock();
+                its_handler(its_due_to_error);
+                _lock.lock();
+            }
+            if (auto const its_stop = check_stop_processing(); its_stop.has_value()) {
+                return its_stop.value();
+            }
         }
     } else {
         while (receive_buffer_->next_message(result)) {
+            dispatching_ = true;
             _lock.unlock(); // fine to unlock, because the caller needs to return, before we would schedule another read
             routing->on_message(result.message_data_, result.message_size_, peer_data_);
             _lock.lock(); // because next_message changes internal state -> lock
+            dispatching_ = false;
+            if (cleanup_handler_ && pending_cleanup_due_to_error_.has_value()) {
+                cleanup_handler_t its_handler = std::move(cleanup_handler_);
+                bool const its_due_to_error = pending_cleanup_due_to_error_.value();
+                pending_cleanup_due_to_error_.reset();
+                _lock.unlock();
+                its_handler(its_due_to_error);
+                _lock.lock();
+            }
+            if (auto const its_stop = check_stop_processing(); its_stop.has_value()) {
+                return its_stop.value();
+            }
         }
     }
+
     if (result.error_) {
         VSOMEIP_ERROR_P << "Received parsing error, socket > " << status_unlock();
         return false;
@@ -678,12 +734,13 @@ void local_endpoint::start_flushing() {
     send_unlock();
 }
 
-void local_endpoint::trigger_error() {
+void local_endpoint::request_cleanup(bool _due_to_error) {
     // post to uphold the interface contract of the local_endpoint:
     // No public API call will lead to a callback invocation
-    boost::asio::post(io_, [weak_self = weak_from_this()] {
+    boost::asio::post(io_, [weak_self = weak_from_this(), _due_to_error] {
         if (auto self = weak_self.lock(); self) {
-            self->escalate();
+            std::unique_lock lock{self->mutex_};
+            self->escalate_internal(lock, _due_to_error);
         }
     });
 }
@@ -756,8 +813,8 @@ template bool local_endpoint::send<protocol::subscribe_answer_command_data>(prot
 template bool
 local_endpoint::send<protocol::single_field_command_data<offer_type_e>>(protocol::single_field_command_data<offer_type_e> const&,
                                                                         std::shared_ptr<trace::connector_impl> const&);
-template bool local_endpoint::send<protocol::single_field_command_data<client_t>>(protocol::single_field_command_data<client_t> const&,
-                                                                                  std::shared_ptr<trace::connector_impl> const&);
+template bool local_endpoint::send<protocol::assign_client_ack_command_data>(protocol::assign_client_ack_command_data const&,
+                                                                             std::shared_ptr<trace::connector_impl> const&);
 template bool local_endpoint::send<protocol::single_field_command_data<pending_remote_offer_id_t>>(
         protocol::single_field_command_data<pending_remote_offer_id_t> const&, std::shared_ptr<trace::connector_impl> const&);
 
