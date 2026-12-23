@@ -26,7 +26,11 @@
 #include <vsomeip/vsomeip.hpp>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdlib>
+#include <future>
+#include <memory>
+#include <set>
 
 namespace vsomeip_v3::testing {
 static std::string const routingmanager_name_{"routingmanagerd"};
@@ -48,13 +52,17 @@ struct test_client_lifecycle : public base_fake_socket_fixture {
         ASSERT_TRUE(await_connectable(routingmanager_name_));
     }
 
-    void start_server() {
+    // _before_offer runs after the registration, but still before the offer goes out.
+    void start_server(std::function<void()> const& _before_offer = {}) {
         server_ = start_client(server_name_);
         ASSERT_NE(server_, nullptr);
         ASSERT_TRUE(server_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
-        server_->offer(service_instance_);
         server_->offer_event(offered_event_.si_, offered_event_.to_event_spec());
         server_->offer_field(offered_field_.si_, offered_field_.to_event_spec());
+        if (_before_offer) {
+            _before_offer();
+        }
+        server_->offer(service_instance_);
     }
 
     void start_client_app() {
@@ -63,9 +71,9 @@ struct test_client_lifecycle : public base_fake_socket_fixture {
         ASSERT_TRUE(client_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
     }
 
-    void start_apps() {
+    void start_apps(std::function<void()> const& _before_offer = {}) {
         start_router();
-        start_server();
+        start_server(_before_offer);
         start_client_app();
     }
 
@@ -96,8 +104,8 @@ struct test_client_lifecycle : public base_fake_socket_fixture {
         return _app->availability_record_.wait_for_last(service_availability::available(_si));
     }
 
-    service_instance service_instance_{0x3344, 0x1};
-    service_instance service_instance_two_{0x3345, 0x1};
+    service_instance service_instance_{.service_ = 0x3344, .instance_ = 0x1, .major_ = 1, .minor_ = 0};
+    service_instance service_instance_two_{.service_ = 0x3345, .instance_ = 0x1, .major_ = 1, .minor_ = 0};
     event_ids offered_event_{service_instance_, 0x8002, 0x1};
     message first_expected_message_{
             client_session{0, 1}, service_instance_, offered_event_.event_id_, vsomeip::message_type_e::MT_NOTIFICATION, {}};
@@ -158,7 +166,7 @@ struct test_concurrent_registration : base_fake_socket_fixture {
     std::string const routingmanager_name_{"routingmanagerd"};
     std::string const app_name_{"concurrent_app"};
 
-    service_instance service_{0x1387, 0x1};
+    service_instance service_{.service_ = 0x1387, .instance_ = 0x1, .major_ = 1, .minor_ = 0};
     vsomeip_v3::method_t method_{0x1221};
     request req_{service_, method_, vsomeip::message_type_e::MT_REQUEST, {}};
 
@@ -166,7 +174,6 @@ struct test_concurrent_registration : base_fake_socket_fixture {
 };
 
 TEST_F(test_client_lifecycle, router_consumes_field_before_service_tries_to_offer_field_is_updated_before_registration) {
-    GTEST_SKIP() << "Provokes a race in application_impl regarding the usage of sec_client_";
 
     start_router();
     routingmanagerd_->request_service(service_instance_);
@@ -174,15 +181,14 @@ TEST_F(test_client_lifecycle, router_consumes_field_before_service_tries_to_offe
 
     server_ = start_client(server_name_);
     ASSERT_NE(server_, nullptr);
-    server_->offer(service_instance_);
     server_->offer_field(offered_field_.si_, offered_field_.to_event_spec());
+    server_->offer(service_instance_);
     send_field_message();
 
     ASSERT_TRUE(routingmanagerd_->subscription_record_.wait_for_last(event_subscription::successfully_subscribed_to(offered_field_)));
     EXPECT_TRUE(routingmanagerd_->message_record_.wait_for(field_checker_));
 }
 TEST_F(test_client_lifecycle, router_consumes_field_before_service_tries_to_offer_field_is_updated_after_registration) {
-    GTEST_SKIP() << "Provokes a race in application_impl regarding the usage of sec_client_";
 
     start_router();
     routingmanagerd_->request_service(service_instance_);
@@ -190,19 +196,18 @@ TEST_F(test_client_lifecycle, router_consumes_field_before_service_tries_to_offe
 
     server_ = start_client(server_name_);
     ASSERT_NE(server_, nullptr);
-    server_->offer(service_instance_);
     server_->offer_field(offered_field_.si_, offered_field_.to_event_spec());
+    server_->offer(service_instance_);
     ASSERT_TRUE(routingmanagerd_->subscription_record_.wait_for_last(event_subscription::successfully_subscribed_to(offered_field_)));
     send_field_message();
     EXPECT_TRUE(routingmanagerd_->message_record_.wait_for(field_checker_));
 }
 TEST_F(test_client_lifecycle, router_consumes_field_after_service_tries_to_offer_before_registration) {
-    GTEST_SKIP() << "Provokes a race in application_impl regarding the usage of sec_client_";
 
     server_ = start_client(server_name_);
     ASSERT_NE(server_, nullptr);
-    server_->offer(service_instance_);
     server_->offer_field(offered_field_.si_, offered_field_.to_event_spec());
+    server_->offer(service_instance_);
     send_field_message();
 
     start_router();
@@ -282,7 +287,7 @@ TEST_F(test_client_lifecycle, cached_field) {
     // subscribing on the server side for both fields,
     // but only handling the first
     client_->request_service(other_service);
-    client_->subscribe_eventgroup_field(field_one);
+    client_->subscribe_field(field_one);
     ASSERT_TRUE(client_->subscription_record_.wait_for_last(event_subscription::successfully_subscribed_to(field_one)));
 
     std::vector<unsigned char> p1 = {0x1, 0x2};
@@ -297,7 +302,7 @@ TEST_F(test_client_lifecycle, cached_field) {
     message_checker const field_checker3{std::nullopt, other_service, field_two.event_id_, vsomeip::message_type_e::MT_NOTIFICATION, p3};
 
     ASSERT_TRUE(client_->message_record_.wait_for(field_checker1)) << client_->message_record_;
-    client_->subscribe_eventgroup_field(field_two);
+    client_->subscribe_field(field_two);
 
     EXPECT_TRUE(client_->message_record_.wait_for(field_checker3)) << client_->message_record_;
 }
@@ -398,9 +403,9 @@ TEST_F(test_client_lifecycle, early_group_subscriptions_to_a_single_service_are_
 TEST_F(test_client_lifecycle, router_offers_field) {
     start_router();
     start_client_app();
-    routingmanagerd_->offer(service_instance_);
     routingmanagerd_->offer_event(offered_event_.si_, offered_event_.to_event_spec());
     routingmanagerd_->offer_field(offered_field_.si_, offered_field_.to_event_spec());
+    routingmanagerd_->offer(service_instance_);
     routingmanagerd_->send_event(offered_field_, field_payload_);
 
     ASSERT_TRUE(subscribe_to_field());
@@ -408,10 +413,9 @@ TEST_F(test_client_lifecycle, router_offers_field) {
 }
 
 TEST_F(test_client_lifecycle, request_reply_no_sub) {
-    start_apps();
+    start_apps([this] { answer_requests_with({0x2, 0x3}); });
 
     client_->request_service(service_instance_);
-    answer_requests_with({0x2, 0x3});
 
     // wait for availability, before sending the request
     // otherwise no guarantee that it is sent out
@@ -423,12 +427,11 @@ TEST_F(test_client_lifecycle, request_reply_no_sub) {
 }
 
 TEST_F(test_client_lifecycle, request_reply_with_sub) {
-    start_apps();
+    start_apps([this] { answer_requests_with({0x2, 0x3}); });
 
     // NOTE: subscription acknowledge happens after service availability, which is why this works!
     ASSERT_TRUE(subscribe_to_event());
 
-    answer_requests_with({0x2, 0x3});
     client_->send_request(request_);
 
     ASSERT_TRUE(server_->message_record_.wait_for_last(expected_request_));
@@ -442,12 +445,12 @@ TEST_F(test_client_lifecycle, request_reply_routingd) {
     start_client_app();
     // no server! router will be server
 
-    // routingd offers service
-    routingmanagerd_->offer(service_instance_);
-    // ..and answers
+    // routingd answers requests..
     std::vector<uint8_t> payload{0x2, 0x3};
     routingmanagerd_->answer_request(request_, [payload] { return payload; });
     expected_reply_.payload_ = payload;
+    // ..and offers the service
+    routingmanagerd_->offer(service_instance_);
 
     client_->request_service(service_instance_);
 
@@ -456,6 +459,76 @@ TEST_F(test_client_lifecycle, request_reply_routingd) {
 
     ASSERT_TRUE(routingmanagerd_->message_record_.wait_for_last(expected_request_));
     EXPECT_TRUE(client_->message_record_.wait_for_last(expected_reply_));
+}
+
+TEST_F(test_client_lifecycle, restarted_client_uses_new_session_ids_for_requests_pending_on_the_server) {
+    /// 1) the client sends a request, but the server is slow to answer
+    /// 2) the client restarts (same client id) and sends the same request again
+    /// 3) the server answers both
+    /// the client must be able to tell the stale response from the fresh one, which requires that the
+    /// two incarnations do not use the same session id.
+    ///
+    /// Note: requests go directly from the client to the server, so it is the router handing out a
+    /// new starting session on re-registration (and not it observing the traffic) that is exercised.
+
+    struct gate {
+        std::promise<void> release_;
+        std::shared_future<void> released_{release_.get_future().share()};
+        std::atomic<int> calls_{0};
+    };
+    auto const slow_server = std::make_shared<gate>();
+
+    start_apps([this, slow_server] {
+        server_->answer_request(request_, [slow_server]() -> std::vector<unsigned char> {
+            if (slow_server->calls_++ == 0) {
+                // Bounded, so an early assertion failure in the test cannot leave this dispatcher blocked forever.
+                slow_server->released_.wait_for(common::scaled_timeout(std::chrono::seconds(5)));
+                return {0x1};
+            }
+            return {0x2};
+        });
+    });
+    client_->request_service(service_instance_);
+    ASSERT_TRUE(await_service());
+
+    TEST_LOG << "[step] first incarnation sends a request the server does not answer yet";
+    client_->send_request(request_);
+    ASSERT_TRUE(server_->message_record_.wait_for_any(message_checker{client_session{0x3490, 1}, service_instance_, method_,
+                                                                      vsomeip::message_type_e::MT_REQUEST, std::vector<unsigned char>{}}));
+
+    TEST_LOG << "[step] restarting the client";
+    stop_client(client_name_);
+    create_app(client_name_);
+    start_client_app();
+    client_->request_service(service_instance_);
+    ASSERT_TRUE(await_service());
+
+    TEST_LOG << "[step] second incarnation sends the same request";
+    client_->send_request(request_);
+    ASSERT_TRUE(await_connection(client_name_, server_name_));
+    ASSERT_TRUE(wait_for_command(client_name_, server_name_, protocol::id_e::SEND_ID, socket_role::server));
+
+    TEST_LOG << "[step] server answers both requests";
+    slow_server->release_.set_value();
+
+    // Sessions of the messages of the given type, which were exchanged with the restarted client.
+    auto const sessions_of = [this](std::vector<message> const& _messages, vsomeip::message_type_e _type) {
+        std::set<vsomeip::session_t> sessions;
+        for (auto const& m : _messages) {
+            if (m.client_session_.client_ == 0x3490 && m.service_instance_ == service_instance_ && m.method_ == method_
+                && m.message_type_ == _type) {
+                sessions.insert(m.client_session_.session_);
+            }
+        }
+        return sessions;
+    };
+
+    EXPECT_TRUE(server_->message_record_.wait_for_any([&](std::vector<message> const& _m) {
+        return sessions_of(_m, vsomeip::message_type_e::MT_REQUEST).size() == 2;
+    })) << "both incarnations used the same session id for their request";
+    EXPECT_TRUE(client_->message_record_.wait_for_any([&](std::vector<message> const& _m) {
+        return sessions_of(_m, vsomeip::message_type_e::MT_RESPONSE).size() == 2;
+    })) << "the client cannot tell the stale response from the fresh one";
 }
 
 TEST_F(test_client_lifecycle, the_server_sends_subscribe_ack_when_the_routing_info_is_late) {
@@ -576,9 +649,9 @@ TEST_F(test_client_lifecycle, missing_initial_events) {
     // but not the focuse of this tests
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     // 3.
-    server_->offer(service_instance_);
     server_->offer_event(offered_event_.si_, offered_event_.to_event_spec());
     server_->offer_field(offered_field_.si_, offered_field_.to_event_spec());
+    server_->offer(service_instance_);
     // 4.
     send_field_message();
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -961,7 +1034,7 @@ TEST_F(test_client_lifecycle, release_and_rerequest_one_service_among_many_ends_
      * messages are held. Only the middle one is released then
      * re-requested; the other two are steady bystanders.
      */
-    service_instance const service_instance_three_{0x3346, 0x1};
+    service_instance const service_instance_three_{.service_ = 0x3346, .instance_ = 0x1, .major_ = 1, .minor_ = 0};
 
     start_apps();
     server_->offer(service_instance_two_);
@@ -1326,9 +1399,9 @@ TEST_F(test_concurrent_registration, deregister_register_service_reachable_by_cl
     ASSERT_TRUE(first_instance->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
 
     // First instance offers service
-    first_instance->offer(service_);
     std::vector<uint8_t> payload_v1{0x01, 0x02};
     first_instance->answer_request(req_, [payload_v1] { return payload_v1; });
+    first_instance->offer(service_);
 
     // Wait for client to see the service available
     ASSERT_TRUE(client->availability_record_.wait_for_last(service_availability::available(service_)));
@@ -1363,9 +1436,9 @@ TEST_F(test_concurrent_registration, deregister_register_service_reachable_by_cl
     ASSERT_TRUE(second_instance->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
 
     // Second instance offers service with different payload
-    second_instance->offer(service_);
     std::vector<uint8_t> payload_v2{0x03, 0x04};
     second_instance->answer_request(req_, [payload_v2] { return payload_v2; });
+    second_instance->offer(service_);
 
     // Client should see service available again (after potential unavailable)
     ASSERT_TRUE(client->availability_record_.wait_for_last(service_availability::available(service_)));
@@ -1466,7 +1539,7 @@ TEST_F(test_client_lifecycle, resubscribe_while_acked_replays_cache_without_dupl
                                   std::chrono::milliseconds(200)));
 
     // The replayed notification must arrive on the client.
-    EXPECT_TRUE(client_->message_record_.wait_for(field_checker_));
+    EXPECT_TRUE(client_->message_record_.wait_for(field_checker_)) << client_->message_record_;
 
     // No NOTIFY_ID must have been sent by the server during this window —
     // proving the notification came from local cache replay, not a fresh server emission.
@@ -1514,14 +1587,15 @@ TEST_F(test_client_lifecycle, resubscribe_after_service_restart_delivers_fresh_n
 // the cyclic timer; routing_manager_client::periodic_notify does the actual sending. Driven only by
 // the timer, a subscriber must receive more than the single on-change value.
 TEST_F(test_client_lifecycle, cyclic_field_keeps_poking_subscriber) {
-    start_apps();
-
     event_ids const cyclic_field{service_instance_, 0x8005, 0x8};
     auto const cycle = common::scaled_timeout(std::chrono::milliseconds(5));
 
-    server_->get_application()->offer_event(cyclic_field.si_.service_, cyclic_field.si_.instance_, cyclic_field.event_id_,
-                                            {cyclic_field.eventgroup_id_}, vsomeip::event_type_e::ET_FIELD, cycle,
-                                            false /*change_resets_cycle*/, true /*update_on_change*/, nullptr, cyclic_field.reliability_);
+    start_apps([&] {
+        server_->get_application()->offer_event(cyclic_field.si_.service_, cyclic_field.si_.instance_, cyclic_field.event_id_,
+                                                {cyclic_field.eventgroup_id_}, vsomeip::event_type_e::ET_FIELD, cycle,
+                                                false /*change_resets_cycle*/, true /*update_on_change*/, nullptr,
+                                                cyclic_field.reliability_);
+    });
 
     request_service();
     client_->subscribe_field(cyclic_field);
@@ -1560,7 +1634,7 @@ struct test_single_io_thread : public base_fake_socket_fixture {
 
     ecu_setup ecu_{"single_io", config_, *socket_manager_};
 
-    service_instance service_{0x3344, 0x1};
+    service_instance service_{.service_ = 0x3344, .instance_ = 0x1, .major_ = 1, .minor_ = 0};
     event_ids field_{service_, 0x8003, 0x6};
 
     void start_apps() {
@@ -1652,10 +1726,10 @@ struct test_provider_consumer_error_isolation : public base_fake_socket_fixture 
     std::string const& c_name_{client_name_two_};
 
     // S1 is offered by A and consumed by B.
-    service_instance s1_{0x3344, 0x1};
+    service_instance s1_{.service_ = 0x3344, .instance_ = 0x1, .major_ = 1, .minor_ = 0};
     event_ids ev1_{s1_, 0x8002, 0x1};
     // S2 is offered by B and consumed by A.
-    service_instance s2_{0x3345, 0x1};
+    service_instance s2_{.service_ = 0x3345, .instance_ = 0x1, .major_ = 1, .minor_ = 0};
     event_ids ev2_{s2_, 0x8002, 0x1};
 
     std::vector<unsigned char> s1_payload_{0x11, 0x22};
@@ -1687,10 +1761,10 @@ struct test_provider_consumer_error_isolation : public base_fake_socket_fixture 
         ASSERT_TRUE(b_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
 
         // A offers S1, B offers S2.
-        a_->offer(s1_);
         a_->offer_event(ev1_.si_, ev1_.to_event_spec());
-        b_->offer(s2_);
+        a_->offer(s1_);
         b_->offer_event(ev2_.si_, ev2_.to_event_spec());
+        b_->offer(s2_);
 
         // B consumes S1 (provider connection B -> A).
         b_->request_service(s1_);
@@ -1730,7 +1804,7 @@ struct test_provider_consumer_error_isolation : public base_fake_socket_fixture 
         entry.client_ = _client;
         entry.address_ = _address;
         entry.port_ = _port;
-        entry.services_.push_back({_si.service_, _si.instance_, major_version_t{0x1}, minor_version_t{0x0}});
+        entry.services_.push_back({.key_ = {_si.service_, _si.instance_, major_version_t{0x1}}, .minor_version_ = minor_version_t{0x0}});
         auto const cmd = protocol::create_routing_info_cmd(client_t{0x0} /* VSOMEIP_ROUTING_CLIENT */, {entry});
         std::vector<unsigned char> payload(protocol::wire_size(cmd));
         protocol::serialize(cmd, payload.data());
@@ -1829,6 +1903,15 @@ TEST_F(test_provider_consumer_error_isolation, provider_socket_failure_does_not_
 // been taken over by a new, live client (here C, which only consumes our S1, so A keeps no consumer
 // entry for it). A new routing_info at address:port must drop ONLY the stale consumer entry and
 // MUST NOT tear down the live provider connection of the new client.
+//
+// The whole sequence is driven by the real system, because what leaves A stale is subtle:
+//  - A requests S2 from B but never sends to it, so A's consumer entry for B has NO endpoint, and
+//    therefore no cleanup handler that could ever retire it.
+//  - When B goes down, the routing host notices and sends the RIE_DELETE for S2. That retires S2's
+//    availability.
+//    B's address:port mapping stays behind in A's consumer_ table.
+//  - C then binds the port B freed (get_local_server_port hands out the lowest free port of the
+//    guest range), so A's leftover mapping now collides with a live client.
 TEST_F(test_provider_consumer_error_isolation, stale_consumer_does_not_tear_down_live_provider_of_new_client) {
 
     rm_ = start_client(routingmanager_name_);
@@ -1837,14 +1920,38 @@ TEST_F(test_provider_consumer_error_isolation, stale_consumer_does_not_tear_down
     a_ = start_client(a_name_);
     ASSERT_NE(a_, nullptr);
     ASSERT_TRUE(a_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
-    a_->offer(s1_);
     a_->offer_event(ev1_.si_, ev1_.to_event_spec());
+    a_->offer(s1_);
 
-    // C is the new, live client: it only CONSUMES S1 (offers nothing), so A holds no consumer_
-    // entry for C — only its accepted provider endpoint C -> A at (127.0.0.1, C_port + 1).
+    // B offers S2 and A requests it, so A takes a consumer entry for B carrying B's address:port.
+    // A never sends to B, so that entry never gets an endpoint.
+    b_ = start_client(b_name_);
+    ASSERT_NE(b_, nullptr);
+    ASSERT_TRUE(b_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
+    b_->offer(s2_);
+    b_->offer_event(ev2_.si_, ev2_.to_event_spec());
+    a_->request_service(s2_);
+    ASSERT_TRUE(a_->availability_record_.wait_for_last(service_availability::available(s2_)))
+            << "A never saw B's S2: " << a_->availability_record_;
+
+    auto const stale_port = server_port(b_name_);
+    ASSERT_TRUE(stale_port.has_value()) << "could not resolve B's server port";
+    auto const old_client = b_->get_client_id();
+
+    // B goes down. The routing host detects it and tells A, which retires S2 — but B's
+    // address:port mapping survives in A's consumer_ table, with no endpoint behind it.
+    stop_client(b_name_);
+    ASSERT_TRUE(a_->availability_record_.wait_for_any(service_availability::unavailable(s2_)))
+            << "A was not told that B's S2 is gone: " << a_->availability_record_;
+
+    // C is the new, live client. It binds the port B just freed and only CONSUMES S1, so A holds
+    // no consumer entry for it — only its accepted provider endpoint C -> A at (address, port + 1).
     c_ = start_client(c_name_);
     ASSERT_NE(c_, nullptr);
     ASSERT_TRUE(c_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
+    ASSERT_EQ(server_port(c_name_), stale_port) << "C did not reuse B's port, so there is no address collision to exercise";
+    ASSERT_NE(c_->get_client_id(), old_client) << "C reused B's client id, which resolves the collision without this path";
+
     c_->request_service(s1_);
     ASSERT_TRUE(c_->availability_record_.wait_for_last(service_availability::available(s1_)));
     c_->subscribe_event(ev1_);
@@ -1855,38 +1962,23 @@ TEST_F(test_provider_consumer_error_isolation, stale_consumer_does_not_tear_down
     ASSERT_TRUE(c_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
             << "baseline S1 notification not received by C: " << c_->message_record_;
 
-    auto const c_port = server_port(c_name_);
-    ASSERT_TRUE(c_port.has_value()) << "could not resolve C's server port";
-    auto const localhost = boost::asio::ip::make_address_v4("127.0.0.1");
-
-    // Fabricated stale old client and the new client; keep both distinct from C's real id.
-    client_t const old_client = 0x6001;
-    client_t const new_client = 0x7777;
-    ASSERT_NE(c_->get_client_id(), old_client);
-    ASSERT_NE(c_->get_client_id(), new_client);
-    service_instance const stale_service{0x7A01, 0x1};
-    service_instance const new_service{0x7A02, 0x1};
-    a_->request_service(stale_service);
-
-    // 1. Plant a STALE consumer mapping on A: the old client "offers" S_STALE at (127.0.0.1, C_port).
-    //    C offers nothing, so this is the only consumer_ entry at that address:port -> unambiguous.
-    ASSERT_TRUE(inject_routing_info_add(a_name_, old_client, stale_service, localhost, *c_port));
-    ASSERT_TRUE(a_->availability_record_.wait_for_any(service_availability::available(stale_service)))
-            << "stale consumer mapping was not installed on A: " << a_->availability_record_;
-
     // Only observe post-trigger effects.
     c_->availability_record_.clear();
     c_->message_record_.clear();
     a_->availability_record_.clear();
 
-    // 2. A new client id shows up at that same address:port. get_client_by_address resolves the OLD
-    //    stale client => its consumer entry is dropped; but the provider endpoint at C_port + 1 is
-    //    bound to C (a different, live client) => it must survive.
-    ASSERT_TRUE(inject_routing_info_add(a_name_, new_client, new_service, localhost, *c_port));
+    // C offers a service A requests, so the routing host announces C at the very address:port A
+    // still maps to the departed B. This is A's first routing_info about C, so
+    // get_client_by_address resolves the OLD client and its leftover consumer entry is dropped;
+    // but the provider endpoint at (port + 1) is bound to C (a different, live client) => it must
+    // survive.
+    service_instance const new_service{.service_ = 0x7A02, .instance_ = 0x1, .major_ = 1, .minor_ = 0};
+    a_->request_service(new_service);
+    c_->offer(new_service);
 
-    // Barrier: the stale consumer mapping is gone => the old-client cleanup ran.
-    ASSERT_TRUE(a_->availability_record_.wait_for_any(service_availability::unavailable(stale_service)))
-            << "old-client consumer cleanup barrier not reached on A: " << a_->availability_record_;
+    // Barrier: A processed the routing_info that carries the collision.
+    ASSERT_TRUE(a_->availability_record_.wait_for_any(service_availability::available(new_service)))
+            << "A never saw C's new service, so the takeover routing_info was not processed: " << a_->availability_record_;
 
     // The live provider connection C -> A must be untouched: C must NOT see S1 go unavailable.
     EXPECT_FALSE(c_->availability_record_.wait_for_any(service_availability::unavailable(s1_),
@@ -1914,7 +2006,7 @@ TEST_F(test_provider_consumer_error_isolation, stale_consumer_and_provider_of_ol
 
     client_t const new_client = 0x7777;
     ASSERT_NE(b_->get_client_id(), new_client);
-    service_instance const new_service{0x7A02, 0x1};
+    service_instance const new_service{.service_ = 0x7A02, .instance_ = 0x1, .major_ = 1};
 
     // Only observe post-trigger effects.
     a_->availability_record_.clear();
@@ -1951,9 +2043,9 @@ struct test_pending_event_registration_split : public base_fake_socket_fixture {
     std::string const& b_name_{client_name_};
 
     // S1 is offered by A and consumed by B; S2 is offered by B and consumed by A.
-    service_instance s1_{0x3344, 0x1};
+    service_instance s1_{.service_ = 0x3344, .instance_ = 0x1, .major_ = 1};
     event_ids ev1_{s1_, 0x8002, 0x1};
-    service_instance s2_{0x3345, 0x1};
+    service_instance s2_{.service_ = 0x3345, .instance_ = 0x1, .major_ = 1};
     event_ids ev2_{s2_, 0x8002, 0x1};
 
     std::vector<unsigned char> s1_payload_{0x11, 0x22};
@@ -1992,10 +2084,10 @@ struct test_pending_event_registration_split : public base_fake_socket_fixture {
         ASSERT_NE(b_, nullptr);
         ASSERT_TRUE(b_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
 
-        a_->offer(s1_);
         a_->offer_event(ev1_.si_, ev1_.to_event_spec());
-        b_->offer(s2_);
+        a_->offer(s1_);
         b_->offer_event(ev2_.si_, ev2_.to_event_spec());
+        b_->offer(s2_);
 
         b_->request_service(s1_);
         ASSERT_TRUE(b_->availability_record_.wait_for_last(service_availability::available(s1_)));
@@ -2035,7 +2127,7 @@ TEST_F(test_pending_event_registration_split, stopping_provided_event_does_not_d
     bring_up();
     assert_both_directions_deliver(s1_payload_, s2_payload_);
 
-    // Provider-side unregister -> erases ev1 from pending_provided_event_registrations_.
+    // Provider-side unregister -> erases ev1 from provided_event_registrations_.
     a_->get_application()->stop_offer_event(s1_.service_, s1_.instance_, ev1_.event_id_);
 
     // The consumer-side registration (ev2) must be unaffected: A still receives fresh S2.
@@ -2053,7 +2145,7 @@ TEST_F(test_pending_event_registration_split, releasing_consumed_event_does_not_
     bring_up();
     assert_both_directions_deliver(s1_payload_, s2_payload_);
 
-    // Consumer-side unregister -> erases ev2 from pending_consumed_event_registrations_.
+    // Consumer-side unregister -> erases ev2 from consumed_event_registrations_.
     a_->get_application()->release_event(s2_.service_, s2_.instance_, ev2_.event_id_);
 
     // The provider-side registration (ev1) must be unaffected: B still receives fresh S1.
@@ -2078,7 +2170,7 @@ TEST_F(test_pending_event_registration_split, resend_provided_events_resends_onl
     EXPECT_TRUE(wait_for_command(a_name_, routingmanager_name_, protocol::id_e::REGISTER_EVENT_ID, socket_role::server))
             << "A did not resend its provided event registration on RESEND_PROVIDED_EVENTS";
 
-    // Stop offering ev1 -> pending_provided_event_registrations_ becomes empty.
+    // Stop offering ev1 -> provided_event_registrations_ becomes empty.
     a_->get_application()->stop_offer_event(s1_.service_, s1_.instance_, ev1_.event_id_);
     clear_command_record(a_name_, routingmanager_name_);
     auto resend_again = make_resend_provided_events_command(rm_->get_client());
@@ -2106,8 +2198,8 @@ TEST_F(test_pending_event_registration_split, same_event_offered_and_consumed_by
     ASSERT_TRUE(b_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
 
     // A offers ev1 (provider set) and subscribes to its OWN ev1 (consumer set): same event, both sets.
-    a_->offer(s1_);
     a_->offer_event(ev1_.si_, ev1_.to_event_spec());
+    a_->offer(s1_);
     a_->request_service(s1_);
     a_->subscribe_event(ev1_);
     ASSERT_TRUE(a_->subscription_record_.wait_for_last(event_subscription::successfully_subscribed_to(ev1_)))
@@ -2126,5 +2218,315 @@ TEST_F(test_pending_event_registration_split, same_event_offered_and_consumed_by
             << "A did not receive its own offered+consumed ev1: " << a_->message_record_;
     EXPECT_TRUE(b_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
             << "B did not receive A's ev1: " << b_->message_record_;
+}
+TEST_F(test_pending_event_registration_split, resend_provided_events_from_non_router_is_ignored) {
+    /// RESEND_PROVIDED_EVENTS is a router-only command: when sent by a peer client it must be dropped
+
+    bring_up();
+
+    clear_command_record(a_name_, routingmanager_name_);
+    auto resend = make_resend_provided_events_command(b_->get_client());
+    ASSERT_TRUE(inject_command_tcp(b_name_, a_name_, resend, socket_role::server));
+    EXPECT_FALSE(wait_for_command(a_name_, routingmanager_name_, protocol::id_e::REGISTER_EVENT_ID, socket_role::server,
+                                  common::scaled_timeout(std::chrono::milliseconds(300))))
+            << "A resent its provided event registration on RESEND_PROVIDED_EVENTS from a non-router peer";
+    EXPECT_FALSE(wait_for_command(a_name_, routingmanager_name_, protocol::id_e::RESEND_PROVIDED_EVENTS_ID, socket_role::server,
+                                  common::scaled_timeout(std::chrono::milliseconds(300))))
+            << "A answered RESEND_PROVIDED_EVENTS from a non-router peer";
+}
+
+// A single app A that both offers and self-subscribes to ev1_, used to probe what notify()'s and
+// notify_one()'s _force argument actually does: bypass the FIELD no-change dedup in
+// provider_event::update() / update_without_subscriber() (see implementation/routing/src/provider_event.cpp).
+struct test_force_notify_dedup : public base_fake_socket_fixture {
+    test_force_notify_dedup() {
+        use_configuration("multiple_client_one_process.json");
+        create_app(routingmanager_name_);
+        create_app(a_name_);
+    }
+
+    std::string const& a_name_{server_name_};
+
+    service_instance s1_{.service_ = 0x3344, .instance_ = 0x1, .major_ = 1};
+    event_ids ev1_{s1_, 0x8002, 0x1};
+    std::vector<unsigned char> s1_payload_{0x11, 0x22};
+
+    static message_checker notification_checker(service_instance const& _si, vsomeip::event_t _event,
+                                                std::vector<unsigned char> const& _payload) {
+        return message_checker{std::nullopt, _si, _event, vsomeip::message_type_e::MT_NOTIFICATION, _payload};
+    }
+
+    app* rm_{};
+    app* a_{};
+
+    // Brings A up as both provider and self-subscriber of ev1_, offered as FIELD or plain EVENT.
+    // A non-zero _cycle offers ev1_ as a cyclic event/field instead of a plain one-shot offer.
+    void bring_up_self_subscribed(vsomeip::event_type_e _type, std::chrono::milliseconds _cycle = {}) {
+        rm_ = start_client(routingmanager_name_);
+        ASSERT_NE(rm_, nullptr);
+        ASSERT_TRUE(await_connectable(routingmanager_name_));
+
+        a_ = start_client(a_name_);
+        ASSERT_NE(a_, nullptr);
+        ASSERT_TRUE(a_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
+
+        a_->request_service(s1_);
+        a_->subscribe_event(ev1_);
+
+        // A offers ev1 (provider set) and subscribes to its OWN ev1 (consumer set)
+        if (_cycle.count() > 0) {
+            a_->get_application()->offer_event(s1_.service_, s1_.instance_, ev1_.event_id_, {ev1_.eventgroup_id_}, _type, _cycle,
+                                               false /*change_resets_cycle*/, true /*update_on_change*/, nullptr, ev1_.reliability_);
+        } else if (_type == vsomeip::event_type_e::ET_FIELD) {
+            a_->offer_field(ev1_.si_, ev1_.to_event_spec());
+        } else {
+            a_->offer_event(ev1_.si_, ev1_.to_event_spec());
+        }
+        a_->offer(s1_);
+
+        ASSERT_TRUE(a_->subscription_record_.wait_for_last(event_subscription::successfully_subscribed_to(ev1_)))
+                << "A failed to subscribe to its own offered ev1";
+    }
+};
+
+// Test 1 (one app offers and consumes the same service) checks that the notify with force = true,
+// same payload after a previous notify is respected and the consumer receives it. It then
+// re-notifies with the same payload but this time with force = false, no notification should reach
+// the consumer
+TEST_F(test_force_notify_dedup, force_send_event_with_no_change) {
+    bring_up_self_subscribed(vsomeip::event_type_e::ET_FIELD);
+
+    // Send notification, must reach the self-subscriber (A)
+    a_->send_event(ev1_, s1_payload_);
+    EXPECT_TRUE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
+            << "A did not receive its own offered+consumed ev1: " << a_->message_record_;
+
+    // Send the same payload with force = true, must reach the self-subscriber (A)
+    a_->message_record_.clear();
+    a_->send_event(ev1_, s1_payload_, true);
+    EXPECT_TRUE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
+            << "A did not receive its own offered+consumed ev1: " << a_->message_record_;
+
+    // Send the same payload yet again, this time with force = false again, must NOT reach the self-subscriber (A)
+    a_->message_record_.clear();
+    a_->send_event(ev1_, s1_payload_, false);
+    EXPECT_FALSE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_), std::chrono::milliseconds(300)))
+            << "A received its own offered+consumed ev1: " << a_->message_record_;
+}
+
+// Test 2: same scenario as Test 1, but with ev1_ offered as a plain EVENT instead of a FIELD.
+// The no-change dedup is field-only, so a repeated notify with the same payload and force = false must
+// still reach the self-subscriber (A) for a plain event.
+TEST_F(test_force_notify_dedup, force_send_event_with_no_change_for_event) {
+    bring_up_self_subscribed(vsomeip::event_type_e::ET_EVENT);
+
+    // Send notification, must reach the self-subscriber (A)
+    a_->send_event(ev1_, s1_payload_);
+    EXPECT_TRUE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
+            << "A did not receive its own offered+consumed ev1: " << a_->message_record_;
+
+    // Send the same payload with force = true, must reach the self-subscriber (A)
+    a_->message_record_.clear();
+    a_->send_event(ev1_, s1_payload_, true);
+    EXPECT_TRUE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
+            << "A did not receive its own offered+consumed ev1: " << a_->message_record_;
+
+    // Send the same payload yet again with force = false: unlike a field, a plain event has no
+    // no-change dedup, so it must still reach the self-subscriber (A)
+    a_->message_record_.clear();
+    a_->send_event(ev1_, s1_payload_, false);
+    EXPECT_TRUE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
+            << "A did not receive its own offered+consumed ev1 (plain event, force=false): " << a_->message_record_;
+}
+
+// Test 3: field_dedup already gates on !timer_, so a cyclic FIELD never applies the same-value dedup
+// in the first place -- force is a no-op for it. This guards against a regression where force would
+// additionally retrigger/duplicate the cyclic send: a forced same-payload notify sent well within the
+// cycle period must reach the self-subscriber exactly once.
+TEST_F(test_force_notify_dedup, force_send_event_does_not_double_notify_on_cyclic_field) {
+    bring_up_self_subscribed(vsomeip::event_type_e::ET_FIELD, common::scaled_timeout(std::chrono::milliseconds(2000)));
+
+    // Set the field once: stores the value and starts the cycle timer.
+    a_->send_event(ev1_, s1_payload_);
+    ASSERT_TRUE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
+            << "A did not receive its own offered+consumed ev1: " << a_->message_record_;
+
+    // Re-send the same payload with force = true, well within the cycle period: must reach the
+    // self-subscriber exactly once -- force must not retrigger/duplicate the cyclic send.
+    a_->message_record_.clear();
+    a_->send_event(ev1_, s1_payload_, true);
+    ASSERT_TRUE(a_->message_record_.wait_for([](auto const& record) { return record.size() >= 1; },
+                                             common::scaled_timeout(std::chrono::milliseconds(50))))
+            << "A did not receive the forced notification on its cyclic field: " << a_->message_record_;
+    EXPECT_FALSE(a_->message_record_.wait_for([](auto const& record) { return record.size() > 1; },
+                                              common::scaled_timeout(std::chrono::milliseconds(50))))
+            << "A received more than one notification for a single forced send on a cyclic field: " << a_->message_record_;
+}
+
+// Test 4: notify_one() analog of Test 1. routing_manager_client::notify_one() reaches
+// provider_event::update_without_subscriber(), which applies the identical field_dedup gate
+// (bypassed by _force) as update() does for notify(). A targets its own client id via notify_one.
+TEST_F(test_force_notify_dedup, force_send_event_one_with_no_change) {
+    bring_up_self_subscribed(vsomeip::event_type_e::ET_FIELD);
+
+    // notify_one, targeting A's own client id, must reach the self-subscriber (A)
+    a_->send_event_one(ev1_, s1_payload_, a_->get_client_id());
+    EXPECT_TRUE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
+            << "A did not receive its own notify_one-ed ev1: " << a_->message_record_;
+
+    // Send the same payload with force = true, must reach the self-subscriber (A)
+    a_->message_record_.clear();
+    a_->send_event_one(ev1_, s1_payload_, a_->get_client_id(), true);
+    EXPECT_TRUE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
+            << "A did not receive its own notify_one-ed ev1: " << a_->message_record_;
+
+    // Send the same payload yet again, this time with force = false again, must NOT reach the self-subscriber (A)
+    a_->message_record_.clear();
+    a_->send_event_one(ev1_, s1_payload_, a_->get_client_id(), false);
+    EXPECT_FALSE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_), std::chrono::milliseconds(300)))
+            << "A received its own notify_one-ed ev1: " << a_->message_record_;
+}
+
+// Test 5: notify_one() analog of Test 2. Same as Test 4, but ev1_ is offered as a plain EVENT
+// instead of a FIELD, so update_without_subscriber's field_dedup never applies -- a repeated
+// notify_one with the same payload and force = false must still reach the self-subscriber (A).
+TEST_F(test_force_notify_dedup, force_send_event_one_with_no_change_for_event) {
+    bring_up_self_subscribed(vsomeip::event_type_e::ET_EVENT);
+
+    // notify_one, targeting A's own client id, must reach the self-subscriber (A)
+    a_->send_event_one(ev1_, s1_payload_, a_->get_client_id());
+    EXPECT_TRUE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
+            << "A did not receive its own notify_one-ed ev1: " << a_->message_record_;
+
+    // Send the same payload with force = true, must reach the self-subscriber (A)
+    a_->message_record_.clear();
+    a_->send_event_one(ev1_, s1_payload_, a_->get_client_id(), true);
+    EXPECT_TRUE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
+            << "A did not receive its own notify_one-ed ev1: " << a_->message_record_;
+
+    // Send the same payload yet again with force = false: unlike a field, a plain event has no
+    // no-change dedup, so it must still reach the self-subscriber (A)
+    a_->message_record_.clear();
+    a_->send_event_one(ev1_, s1_payload_, a_->get_client_id(), false);
+    EXPECT_TRUE(a_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
+            << "A did not receive its own notify_one-ed ev1 (plain event, force=false): " << a_->message_record_;
+}
+
+struct test_payload_set : public test_client_lifecycle {
+    void start_apps_gated() {
+        start_router();
+        ASSERT_TRUE(setup_data_pipe(server_name_, routingmanager_name_, socket_role::client, r2s_gate_->get_data_pipe()));
+        start_server();
+        start_client_app();
+    }
+
+    std::shared_ptr<command_gate> r2s_gate_ = command_gate::create();
+};
+
+/**
+ * A stop offer that is still in flight must not clear the payload of a field
+ * that the application has already re-offered.
+ *
+ * Sequence being reproduced:
+ *   1. the application stop-offers the service (e.g. a stub re-registration),
+ *   2. it immediately re-offers it and refills the field payload,
+ *   3. the DELETE_SERVICE_INSTANCE belonging to step 1 only now reaches the
+ *      application's own client library and runs on_stop_offer_service.
+ *
+ * If on_stop_offer_service iterates the *provided* events, is_set_ of the
+ * freshly refilled field is cleared and every later notification is answered
+ * with "Event payload not (yet) set!" / "Initial value ... not yet set",
+ * for the whole lifetime of the application.
+ */
+TEST_F(test_payload_set, stale_stop_offer_must_not_clear_reoffered_field_payload) {
+
+    start_apps_gated();
+
+    // This is required for the issue to happen, as the app receives the stop offer
+    // itself sent which would unset the payload
+    server_->request_service(service_instance_);
+
+    // Baseline: the field has a value and reaches the consumer.
+    send_field_message();
+    ASSERT_TRUE(subscribe_to_field());
+    ASSERT_TRUE(client_->message_record_.wait_for(field_checker_)) << client_->message_record_;
+    client_->message_record_.clear();
+
+    // Hold the next ROUTING_INFO on its way to the offering application.
+    r2s_gate_->block_at(vsomeip_v3::protocol::id_e::ROUTING_INFO_ID);
+
+    stop_offer();
+    ASSERT_TRUE(r2s_gate_->wait_for_blocked());
+
+    // Re-offer and refill the payload while the stop offer is still held back.
+    // These are local operations in the application's own client library, so
+    // they complete even though the router -> server direction is blocked.
+    server_->offer_field(offered_field_.si_, offered_field_.to_event_spec());
+    server_->offer(service_instance_);
+    server_->send_event(offered_field_, field_payload_);
+
+    // Release the stale stop offer.
+    r2s_gate_->block(false);
+
+    // Wait until the stale stop offer has actually been processed by the
+    // offering application. The gate sits on the router -> server link, so the
+    // delete is delivered ahead of the add that follows it; the server seeing
+    // its own service available again proves the delete is already through.
+    ASSERT_TRUE(server_->availability_record_.wait_for_last(service_availability::available(service_instance_)));
+
+    client_->message_record_.clear();
+
+    client_->subscribe_field(offered_field_);
+    ASSERT_TRUE(client_->subscription_record_.wait_for_last(event_subscription::successfully_subscribed_to(offered_field_)));
+
+    EXPECT_TRUE(client_->message_record_.wait_for(field_checker_)) << client_->message_record_;
+}
+
+struct test_late_routing_info : public test_client_lifecycle {
+    // Start the applications without the client receiving the offer for the event.
+    // This way, the subscription stay on client pending subscriptions,
+    // and will only be sent after the offer is received by the client.
+    void start_apps_without_offer() {
+        start_router();
+
+        server_ = start_client(server_name_);
+        ASSERT_NE(server_, nullptr);
+        ASSERT_TRUE(server_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
+        server_->offer_event(offered_event_.si_, offered_event_.to_event_spec());
+
+        start_client_app();
+    }
+};
+
+// Ensure that no consumer endpoint is created after the client has began to stop
+// To do so, begin the stop process on the client, and after deliver an offer for a service
+// which the client has subscribed, and as such is stored in its pending subscriptions
+TEST_F(test_late_routing_info, no_consumer_endpoint_is_created_once_the_client_is_deregistered) {
+    start_apps_without_offer();
+
+    // Subscribe the service so it stays on the client pending subscriptions
+    client_->request_service(service_instance_);
+    client_->subscribe_event(offered_event_);
+
+    // Dont let the offer reach the client
+    // The offer will sit on the client socket, waiting to be processed
+    clear_command_record(client_name_, routingmanager_name_);
+    ASSERT_TRUE(delay_message_processing(client_name_, routingmanager_name_, true, socket_role::client));
+    server_->offer(service_instance_);
+    // Ensure that the offer has reached the client socket
+    ASSERT_TRUE(wait_for_command(client_name_, routingmanager_name_, vsomeip_v3::protocol::id_e::ROUTING_INFO_ID, socket_role::client));
+
+    // Keep the client sender endpoint busy with a send that never completes, so the flush started by
+    // stop() cannot finish before the offer is processed.
+    ASSERT_TRUE(delay_sending(client_name_, routingmanager_name_, true, socket_role::client));
+    // Request an unrelated service so that the client sender endpoint keeps sending
+    client_->request_service(service_instance_two_);
+
+    // Begin the stop process of the client, and only after deliver the offer to it.
+    client_->get_application()->stop();
+    ASSERT_TRUE(delay_message_processing(client_name_, routingmanager_name_, false, socket_role::client));
+
+    EXPECT_FALSE(await_connection(client_name_, server_name_, common::scaled_timeout(std::chrono::milliseconds(100))))
+            << "the client opened a consumer connection to the offering application after it had begun stopping";
 }
 }

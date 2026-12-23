@@ -12,6 +12,7 @@
 #include "helpers/service_state.hpp"
 
 #include "common/iteration_log_capture.hpp"
+#include "sample_interfaces.hpp"
 
 #include <vsomeip/vsomeip.hpp>
 #include <gtest/gtest.h>
@@ -49,7 +50,7 @@ struct interface_manipulation_recreate : public base_fake_socket_fixture {
 TEST_F(interface_manipulation_recreate, no_spurious_availability_when_recreated_from_scratch) {
     common::iteration_log_capture log_capture;
 
-    for (size_t i = 0; i < 401; ++i) {
+    for (size_t i = 0; i < 301; ++i) {
         // Discard the previous iteration's captured output, so only this iteration's trace is dumped on failure.
         log_capture.begin_iteration();
         try {

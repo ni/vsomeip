@@ -137,7 +137,7 @@ void local_socket_tcp_impl::async_receive(boost::asio::mutable_buffer _buffer, r
                     // necessary, because local connections are TCP RST'd, and in order to guarantee no
                     // loss of data, there is (active!) waiting for TCP ACKs - which relies on speedy delivery of TCP ACKs
                     if (!self->socket_->set_quick_ack()) {
-                        VSOMEIP_WARNING_P << "Could not setsockopt(TCP_QUICKACK), errno " << errno;
+                        VSOMEIP_WARNING << VSOMEIP_LOG_PREFIX << "::async_receive: Could not setsockopt(TCP_QUICKACK), errno " << errno;
                     }
                 }
             }
@@ -229,7 +229,7 @@ void local_socket_tcp_impl::set_socket_options(configuration const& _configurati
             VSOMEIP_WARNING_P << "Could not setsockopt(SO_KEEPALIVE) to true, " << ec.message() << ", " << name_;
         }
 
-#if defined(__linux__) || defined(ANDROID)
+#if defined(__linux__)
         // set a user timeout
         // along the keep alives, this ensures connection closes if endpoint is unreachable
         if (!socket_->set_user_timeout(_configuration.get_local_tcp_user_timeout())) {

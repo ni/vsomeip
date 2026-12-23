@@ -83,12 +83,12 @@ public:
     }
 
     void offer_and_notify() {
-        app_->offer_service(service_info_.service_id, service_info_.instance_id);
         // offer field
         std::set<vsomeip::eventgroup_t> its_eventgroups;
         its_eventgroups.insert(service_info_.eventgroup_id);
         app_->offer_event(service_info_.service_id, service_info_.instance_id, static_cast<vsomeip::event_t>(service_info_.event_id),
                           its_eventgroups, vsomeip::event_type_e::ET_FIELD, std::chrono::milliseconds::zero(), false, true, nullptr);
+        app_->offer_service(service_info_.service_id, service_info_.instance_id);
 
         // set value to field
         std::shared_ptr<vsomeip::payload> its_payload = vsomeip::runtime::get()->create_payload();
@@ -137,7 +137,7 @@ std::string host_executor{"../../../examples/routingmanagerd/routingmanagerd"};
 std::string slave_executor{"./initial_event_boardnet_test_slave_starter.sh"};
 
 TEST(someip_initial_boardnet_event_test, wait_for_initial_events_of_all_services) {
-    setenv("VSOMEIP_CONFIGURATION", "initial_event_boardnet_test_master.json", 0);
+    setenv("VSOMEIP_CONFIGURATION", "initial_event_boardnet_test_master.json", 1);
 
     // Start host
     process_manager host{host_executor, {}};

@@ -29,12 +29,10 @@ private:
 
     void close(boost::system::error_code& ec) override;
 
-    bool native_non_blocking() const override;
-    void native_non_blocking(bool mode, boost::system::error_code& ec) override;
+    void native_non_blocking(bool mode, boost::system::error_code& ec);
 
     void set_option(boost::asio::ip::udp::socket::reuse_address ra, boost::system::error_code& ec) override;
     void set_option(boost::asio::ip::multicast::outbound_interface outbound, boost::system::error_code& ec) override;
-    void set_option(boost::asio::ip::udp::socket::broadcast broad, boost::system::error_code& ec) override;
     void set_option(boost::asio::ip::udp::socket::receive_buffer_size rx_size, boost::system::error_code& ec) override;
     void set_option(boost::asio::ip::multicast::join_group join, boost::system::error_code& ec) override;
     void set_option(boost::asio::ip::multicast::leave_group leave, boost::system::error_code& ec) override;
@@ -42,10 +40,6 @@ private:
 
 #if defined(__linux__) || defined(__QNX__)
     void set_option(udp_bind_to_device _opt, boost::system::error_code& _ec) override;
-    void set_option(udp_packet_info_ip4 _opt, boost::system::error_code& _ec) override;
-    void set_option(udp_packet_info_ip6 _opt, boost::system::error_code& _ec) override;
-    void set_option(udp_send_timeout _opt, boost::system::error_code& _ec) override;
-    void set_option(udp_receive_timeout _opt, boost::system::error_code& _ec) override;
     bool can_read_fd_flags() override;
 #endif
 #ifdef __linux__
@@ -76,9 +70,6 @@ private:
 
     // Track if socket is IPv6 for correct socket creation and option handling
     bool is_ipv6_;
-
-    // Cached state for platforms/backends where querying non-blocking mode is limited.
-    bool non_blocking_mode_;
 
     // Epoch counter for cancellation
     std::atomic<std::uint64_t> cancel_epoch_;

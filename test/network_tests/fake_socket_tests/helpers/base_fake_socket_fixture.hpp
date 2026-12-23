@@ -51,6 +51,12 @@ struct base_fake_socket_fixture : ::testing::Test {
     ~base_fake_socket_fixture();
 
     /**
+     * Fails the test if any application had a timer firing back to back.
+     * @see socket_manager::spinning_timer_apps()
+     */
+    void TearDown() override;
+
+    /**
      * this function will set the environment variable that will be used
      * from vsomeip apps to deduce the path to the configuration file.
      * Because this function is not thread save neither libdlt, nor any app
@@ -102,6 +108,9 @@ struct base_fake_socket_fixture : ::testing::Test {
      */
     [[nodiscard]] bool await_multicast_join(boost::asio::ip::address const& _multicast, size_t _min_count = 1,
                                             std::chrono::milliseconds _timeout = std::chrono::seconds(3));
+
+    [[nodiscard]] bool await_multicast_leave(boost::asio::ip::address const& _multicast, size_t _max_count = 0,
+                                             std::chrono::milliseconds _timeout = std::chrono::seconds(3));
 
     /**
      * Waits until _timeout expires or the application identified by _client and _server established a
@@ -213,10 +222,9 @@ struct base_fake_socket_fixture : ::testing::Test {
                                        std::shared_ptr<data_pipe> const& _pipe);
 
     /**
-     * @see socket_manager::setup_data_pipe
+     * @see socket_manager::set_udp_data_pipe
      */
-    [[nodiscard]] bool setup_data_pipe(boost::asio::ip::udp::endpoint const& _ep, std::string const& _app_name, socket_role _applied_on,
-                                       std::shared_ptr<data_pipe> const& _pipe);
+    [[nodiscard]] bool set_udp_data_pipe(udp_party _sender, udp_party _receiver, std::shared_ptr<data_pipe> const& _pipe);
 
     /**
      * @see socket_manager::wait_for_command
@@ -251,6 +259,11 @@ struct base_fake_socket_fixture : ::testing::Test {
      * @see socket_manager::fail_on_tcp_port_bind
      */
     void fail_on_tcp_port_bind(port_t _port, bool _fail);
+
+    /**
+     * @see socket_manager::react_on_unassigned_udp_port
+     */
+    void react_on_unassigned_udp_port(bool _react);
 
     /**
      * @see socket_manager::set_ignore_broken_pipe

@@ -177,20 +177,6 @@ TEST_F(xnet_udp_socket_sync_fixture, bind_family_mismatch_returns_error_without_
     EXPECT_EQ(g_state.bind_calls, 0);
 }
 
-TEST_F(xnet_udp_socket_sync_fixture, set_broadcast_option_is_tolerated_on_xnet) {
-    auto socket = create_socket();
-
-    boost::system::error_code ec;
-    socket->open(boost::asio::ip::udp::v4(), ec);
-    ASSERT_FALSE(ec);
-
-    auto setopt_calls_before = g_state.setopt_calls;
-    socket->set_option(boost::asio::ip::udp::socket::broadcast(true), ec);
-
-    xnet_test_utils::expect_success(ec);
-    EXPECT_EQ(g_state.setopt_calls, setopt_calls_before);
-}
-
 TEST_F(xnet_udp_socket_sync_fixture, get_option_and_local_endpoint_reflect_backend_values) {
     auto socket = create_socket();
 

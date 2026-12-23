@@ -66,6 +66,17 @@ void socket_manager::clear_handler(std::string const& app) {
     }
 }
 
+void socket_manager::set_peer_identity(std::string const& _app_name, vsomeip_sec_client_t const& _identity) {
+    std::scoped_lock lock{mtx_};
+    app_name_to_identity_[_app_name] = _identity;
+}
+
+std::optional<vsomeip_sec_client_t> socket_manager::get_peer_identity(std::string const& _app_name) const {
+    std::scoped_lock lock{mtx_};
+    auto const it = app_name_to_identity_.find(_app_name);
+    return it == app_name_to_identity_.end() ? std::nullopt : std::optional<vsomeip_sec_client_t>{it->second};
+}
+
 void socket_manager::add_socket(std::weak_ptr<fake_socket_handle> _state, boost::asio::io_context* _io, socket_type _type) {
     if (auto const state = _state.lock(); state) {
         auto fd = next_fd_++;
@@ -285,7 +296,6 @@ void socket_manager::remove_acceptor(fd_t _fd, uds_endpoint _ep) {
 [[nodiscard]] bool socket_manager::bind_socket(std::shared_ptr<fake_udp_socket_handle> _handle, boost::asio::ip::udp::endpoint const& _ep,
                                                fd_t _fd) {
     bool pending_delay{false};
-    std::vector<pending_someip_pipe> pending_pipes;
 
     {
         auto const lock = std::scoped_lock(mtx_);
@@ -312,28 +322,11 @@ void socket_manager::remove_acceptor(fd_t _fd, uds_endpoint _ep) {
                 pending_delay = it->second;
             }
         }
-
-        if (auto app_it = pending_someip_pipes_.find(_handle->get_app_name()); app_it != pending_someip_pipes_.end()) {
-            if (auto ep_it = app_it->second.find(_ep); ep_it != app_it->second.end()) {
-                pending_pipes = ep_it->second;
-                if (_ep.address() != boost::asio::ip::address_v4::any()) {
-                    app_it->second.erase(ep_it);
-                    if (app_it->second.empty()) {
-                        pending_someip_pipes_.erase(app_it);
-                    }
-                }
-            }
-        }
     }
 
     if (pending_delay) {
         LOCAL_LOG << "applying pending sending delay (" << pending_delay << ") on bind for sender endpoint: " << _ep;
         _handle->delay_message_processing(pending_delay);
-    }
-
-    for (auto const& pipe : pending_pipes) {
-        LOCAL_LOG << "Applying pending pipe to endpoint: " << _ep << " from application " << _handle->get_app_name();
-        _handle->replace_pipe(pipe.pipe_, pipe.applied_on_);
     }
 
     return true;
@@ -518,6 +511,14 @@ void socket_manager::fail_on_tcp_port_bind(port_t _port, bool fail) {
     }
 }
 
+void socket_manager::react_on_unassigned_udp_port(bool _react) {
+    auto lock = std::unique_lock(mtx_);
+    if (_react != react_on_unassigned_udp_port_) {
+        react_on_unassigned_udp_port_ = _react;
+        LOCAL_LOG << "setting react_on_unassigned_udp_port_: " << _react;
+    }
+}
+
 [[nodiscard]] bool socket_manager::await_connectable(std::string const& _app, std::chrono::milliseconds _timeout) {
     // fake_tcp_acceptor_handle need to outlive mtx_ so declare it before
     std::vector<std::shared_ptr<fake_tcp_acceptor_handle>> handles_to_hold;
@@ -532,6 +533,22 @@ void socket_manager::fail_on_tcp_port_bind(port_t _port, bool fail) {
                     return acceptor->is_awaiting_connection();
                 }
             }
+        }
+        return false;
+    });
+}
+
+[[nodiscard]] bool socket_manager::await_acceptor(boost::asio::ip::tcp::endpoint const& _ep, std::chrono::milliseconds _timeout) {
+    std::shared_ptr<fake_tcp_acceptor_handle> handle_to_hold;
+    auto lock = std::unique_lock(mtx_);
+    return connectable_cv_.wait_for(lock, _timeout, [&, this] {
+        auto const it = ep_to_acceptor_states_.find(_ep);
+        if (it == ep_to_acceptor_states_.end()) {
+            return false;
+        }
+        if (auto const acceptor = it->second.lock()) {
+            handle_to_hold = acceptor;
+            return acceptor->is_awaiting_connection();
         }
         return false;
     });
@@ -584,6 +601,15 @@ void socket_manager::set_ignore_ip(boost::asio::ip::address _ip, bool _ignore_co
         ignored_networks_.insert(_ip);
     } else {
         ignored_networks_.erase(_ip);
+    }
+}
+
+void socket_manager::set_block_udp_messages(boost::asio::ip::address _ip, bool _block) {
+    std::scoped_lock lock(mtx_);
+    bool& current = block_udp_messages_[_ip];
+    if (current != _block) {
+        current = _block;
+        LOCAL_LOG << __func__ << ": setting block udp message to/from " << _ip << ": " << _block;
     }
 }
 
@@ -655,62 +681,6 @@ void socket_manager::set_ignore_nothing_to_read_from(std::string const& _client,
 void socket_manager::clear_command_record(std::string const& _client, std::string const& _server) {
     auto connection = get_or_create_connection(_client, _server);
     connection->clear_command_record();
-}
-
-bool socket_manager::setup_data_pipe(boost::asio::ip::udp::endpoint const& _ep, std::string const& _app_name, socket_role _applied_on,
-                                     std::shared_ptr<data_pipe> const& _pipe) {
-    std::shared_ptr<fake_udp_socket_handle> udp_handle;
-    {
-        std::scoped_lock lock(mtx_);
-        fd_t fd{0};
-
-        if (_ep.address() == boost::asio::ip::address_v4::any()) {
-            if (auto const ep_it = binded_multicast_endpoints_.find(_app_name); ep_it != binded_multicast_endpoints_.end()) {
-                for (const auto& multicast_ep : ep_it->second) {
-                    if (multicast_ep.first == _ep) {
-                        fd = multicast_ep.second;
-                        break;
-                    }
-                }
-            }
-        } else if (auto const ep_it = endpoint_udp_to_fd_.find(_ep); ep_it != endpoint_udp_to_fd_.end()) {
-            fd = ep_it->second;
-        }
-
-        if (fd == 0 || _ep.address() == boost::asio::ip::address_v4::any()) {
-            // Endpoint not yet bound.
-            // Multicast endpoints will always remain in the pending pipes, as the endpoint can be restarted while processing multicast
-            // options.
-            // Keep one pending pipe per role so that both a server and a client can coexist on the same endpoint;
-            // a repeated setup for the same role replaces the previous pipe.
-            auto& pipes = pending_someip_pipes_[_app_name][_ep];
-            auto const existing =
-                    std::find_if(pipes.begin(), pipes.end(), [_applied_on](auto const& _p) { return _p.applied_on_ == _applied_on; });
-            if (existing != pipes.end()) {
-                existing->pipe_ = _pipe;
-            } else {
-                pipes.push_back({_pipe, _applied_on});
-            }
-        }
-
-        if (fd == 0) {
-            return true;
-        }
-
-        auto const h_it = fd_to_handle_.find(fd);
-        if (h_it == fd_to_handle_.end()) {
-            LOCAL_LOG << "No handle associated with the fd: " << fd;
-            return false;
-        }
-        udp_handle = std::dynamic_pointer_cast<fake_udp_socket_handle>(h_it->second.lock());
-    }
-
-    if (!udp_handle) {
-        return false;
-    }
-    udp_handle->replace_pipe(_pipe, _applied_on);
-
-    return true;
 }
 
 bool socket_manager::setup_data_pipe(std::string const& _client, std::string const& _server, socket_role _applied_on,
@@ -879,35 +849,409 @@ void socket_manager::leave_multicast_group(boost::asio::ip::address _multicast, 
             multicast_to_fds_.erase(it_address);
         }
     }
+    multicast_join_cv_.notify_all();
 }
 
-void socket_manager::send_someip(std::vector<unsigned char> const& _buffer, boost::asio::ip::udp::endpoint _src,
-                                 boost::asio::ip::udp::endpoint _dst) {
-    if (_dst.address().is_multicast()) {
-        LOCAL_LOG << " trying to send multicast message from " << _src << " to " << _dst;
-        std::vector<std::shared_ptr<fake_socket_handle>> multicast_group;
-        {
-            auto lock = std::unique_lock(mtx_);
-            if (auto it_multicast = multicast_to_fds_.find(_dst.address()); it_multicast != multicast_to_fds_.end()) {
-                for (auto const& fd : it_multicast->second) {
-                    if (auto handle_it = fd_to_handle_.find(fd); handle_it != fd_to_handle_.end()) {
-                        if (auto shared_handle = handle_it->second.lock(); shared_handle) {
-                            multicast_group.push_back(shared_handle);
-                        }
-                    }
+[[nodiscard]] bool socket_manager::await_multicast_leave(boost::asio::ip::address const& _multicast, size_t _max_count,
+                                                         std::chrono::milliseconds _timeout) {
+    auto lock = std::unique_lock(mtx_);
+    return multicast_join_cv_.wait_for(lock, _timeout, [&] {
+        auto it = multicast_to_fds_.find(_multicast);
+        return it == multicast_to_fds_.end() || it->second.size() <= _max_count;
+    });
+}
+
+namespace {
+bool matches(udp_party const& _party, boost::asio::ip::udp::endpoint const& _ep, std::optional<std::string> const& _app_name) {
+    return (!_party.endpoint_ || *_party.endpoint_ == _ep) && (!_party.app_name_ || _party.app_name_ == _app_name);
+}
+}
+
+std::optional<std::string> socket_manager::resolve_udp_app_unlocked(boost::asio::ip::udp::endpoint const& _ep,
+                                                                    std::vector<std::shared_ptr<fake_socket_handle>>& _keep_alive) const {
+    fd_t fd{0};
+    if (auto const it = endpoint_udp_to_fd_.find(_ep); it != endpoint_udp_to_fd_.end()) {
+        fd = it->second;
+    }
+    if (fd == 0) {
+        return std::nullopt;
+    }
+    if (auto const h_it = fd_to_handle_.find(fd); h_it != fd_to_handle_.end()) {
+        if (auto handle = h_it->second.lock(); handle) {
+            auto its_app_name = handle->get_app_name();
+            _keep_alive.push_back(std::move(handle));
+            return its_app_name;
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<std::shared_ptr<fake_udp_socket_handle>> socket_manager::resolve_multicast_group(boost::asio::ip::udp::endpoint const& _src,
+                                                                                             boost::asio::ip::udp::endpoint const& _dst,
+                                                                                             bool& _blocked) {
+    std::vector<std::shared_ptr<fake_udp_socket_handle>> group;
+    std::vector<std::shared_ptr<fake_socket_handle>> keep_alive; // cannot hold mtx_ while destroying handle!
+    std::scoped_lock lock(mtx_);
+    _blocked = block_udp_messages_[_src.address()] || block_udp_messages_[_dst.address()];
+    if (_blocked) {
+        return group;
+    }
+    if (auto it_multicast = multicast_to_fds_.find(_dst.address()); it_multicast != multicast_to_fds_.end()) {
+        for (auto const& fd : it_multicast->second) {
+            if (auto handle_it = fd_to_handle_.find(fd); handle_it != fd_to_handle_.end()) {
+                auto its_handle = handle_it->second.lock();
+                if (!its_handle) {
+                    continue;
+                }
+                if (auto udp_handle = std::dynamic_pointer_cast<fake_udp_socket_handle>(its_handle); udp_handle) {
+                    group.push_back(std::move(udp_handle));
+                }
+                keep_alive.push_back(std::move(its_handle));
+            }
+        }
+    }
+    return group;
+}
+
+std::vector<std::shared_ptr<fake_udp_socket_handle>>
+socket_manager::find_multicast_members(boost::asio::ip::address const& _address,
+                                       [[maybe_unused]] std::scoped_lock<std::mutex> const& _lock) const {
+    std::vector<std::shared_ptr<fake_udp_socket_handle>> members;
+    if (auto it = multicast_to_fds_.find(_address); it != multicast_to_fds_.end()) {
+        for (auto const& fd : it->second) {
+            if (auto h_it = fd_to_handle_.find(fd); h_it != fd_to_handle_.end()) {
+                if (auto handle = std::dynamic_pointer_cast<fake_udp_socket_handle>(h_it->second.lock()); handle) {
+                    members.push_back(handle);
                 }
             }
         }
+    }
+    return members;
+}
 
-        for (auto const& handle : multicast_group) {
-            if (auto udp_handle = std::dynamic_pointer_cast<fake_udp_socket_handle>(handle); udp_handle) {
-                udp_handle->consume(_buffer, _src, _dst);
+std::shared_ptr<fake_udp_socket_handle> socket_manager::find_multicast_member(boost::asio::ip::address const& _address,
+                                                                              std::string const& _app_name,
+                                                                              std::vector<std::shared_ptr<fake_socket_handle>>& _keep_alive,
+                                                                              std::scoped_lock<std::mutex> const& _lock) const {
+    std::shared_ptr<fake_udp_socket_handle> found;
+    for (auto const& member : find_multicast_members(_address, _lock)) {
+        if (member->get_app_name() == _app_name) {
+            found = member;
+        }
+        _keep_alive.push_back(member);
+    }
+    return found;
+}
+
+[[nodiscard]] bool socket_manager::set_udp_data_pipe(udp_party _sender, udp_party _receiver, std::shared_ptr<data_pipe> const& _pipe) {
+    // Real multicast has no point-to-point channel to narrow: a receiver that unambiguously targets one
+    // group member (a literal multicast address + app_name_) can only ever be reached via the per-recipient
+    // path, which itself requires an unconstrained sender (see find_member_pipe()) -- a constrained sender
+    // here could never match anything there. Note this is *not* about app_name_ alone: a receiver named only
+    // by app_name_ (endpoint_ unset) is perfectly valid with a constrained sender too -- it's simply a
+    // unicast rule (matched via find_next_pipe()), never reached by the multicast-only per-member lookup,
+    // which itself requires an unconstrained sender regardless of receiver shape.
+    if (_receiver.app_name_ && _receiver.endpoint_ && _receiver.endpoint_->address().is_multicast()
+        && (_sender.endpoint_ || _sender.app_name_)) {
+        LOCAL_LOG << "rejecting udp_pipe_rule: a per-recipient multicast receiver cannot be narrowed by sender -- "
+                     "use udp_party::any() as sender";
+        return false;
+    }
+
+    {
+        std::scoped_lock lock(mtx_);
+        auto const it = std::find_if(udp_pipe_rules_.begin(), udp_pipe_rules_.end(), [&](udp_pipe_rule const& _rule) {
+            return (_rule.sender_.endpoint_ == _sender.endpoint_ && _rule.sender_.app_name_ == _sender.app_name_
+                    && _rule.receiver_.endpoint_ == _receiver.endpoint_ && _rule.receiver_.app_name_ == _receiver.app_name_)
+                    || (_rule.pipe_.get() == _pipe.get());
+        });
+        if (it != udp_pipe_rules_.end()) {
+            LOCAL_LOG << "[ERROR] udp pipe rules are not expected to be removed! Doing so might lead to a circuit in udp delivery";
+            return false;
+        } else {
+            udp_pipe_rules_.push_back({_sender, _receiver, _pipe});
+        }
+    }
+
+    _pipe->init([weak_self = weak_from_this(), weak_pipe = std::weak_ptr<data_pipe>(_pipe)] {
+        auto self = weak_self.lock();
+        auto pipe = weak_pipe.lock();
+        if (self && pipe) {
+            self->flush_pipe(pipe);
+        }
+    });
+
+    return true;
+}
+
+bool socket_manager::send_someip(std::vector<unsigned char> const& _buffer, boost::asio::ip::udp::endpoint _src,
+                                 boost::asio::ip::udp::endpoint _dst) {
+    if (_dst.address().is_multicast()) {
+        return send_someip_to_multicast(_buffer, _src, _dst);
+    } else {
+        return send_someip_to_peer(_buffer, _src, _dst);
+    }
+}
+
+bool socket_manager::send_someip_to_multicast(std::vector<unsigned char> const& _buffer, boost::asio::ip::udp::endpoint _src,
+                                              boost::asio::ip::udp::endpoint _dst) {
+    std::vector<std::shared_ptr<data_pipe>> pipes;
+    std::vector<std::shared_ptr<fake_socket_handle>> keep_alive; // cannot hold mtx_ while destroying handle!
+    {
+        std::scoped_lock lock(mtx_);
+        if (block_udp_messages_[_src.address()] || block_udp_messages_[_dst.address()]) {
+            LOCAL_LOG << " message from " << _src << " to " << _dst << " blocked";
+            return !react_on_unassigned_udp_port_;
+        }
+        route_multicast_datagram(nullptr, _buffer, _src, _dst, lock, pipes, keep_alive);
+    }
+    for (auto const& pipe : pipes) {
+        flush_pipe(pipe);
+    }
+    return true;
+}
+bool socket_manager::send_someip_to_peer(std::vector<unsigned char> const& _buffer, boost::asio::ip::udp::endpoint _src,
+                                         boost::asio::ip::udp::endpoint _dst) {
+    std::shared_ptr<data_pipe> matched_pipe;
+    std::shared_ptr<fake_socket_handle> shared_handle;
+    std::vector<std::shared_ptr<fake_socket_handle>> keep_alive; // cannot hold mtx_ while destroying handle!
+    {
+        std::scoped_lock lock(mtx_);
+        if (block_udp_messages_[_src.address()] || block_udp_messages_[_dst.address()]) {
+            LOCAL_LOG << " message from " << _src << " to " << _dst << " blocked";
+            return !react_on_unassigned_udp_port_;
+        }
+        if (matched_pipe = find_next_pipe(nullptr, _src, _dst, lock, keep_alive); matched_pipe) {
+            control_data_t data{.buffer_ = _buffer, .addresses_ = std::optional<addresses>{{.src_ = _src, .dst_ = _dst}}};
+            matched_pipe->add_data(data);
+        } else {
+            return deliver_udp_to_peer(_buffer, _src, _dst, shared_handle, lock);
+        }
+    }
+    flush_pipe(matched_pipe);
+    return true;
+}
+
+void socket_manager::flush_pipe(std::shared_ptr<data_pipe> const& _pipe) {
+    // lock the drainage of the pipe to avoid parallel flushings to interleave
+    std::shared_ptr<fake_socket_handle> shared_handle;
+    std::vector<std::shared_ptr<data_pipe>> pipes;
+    std::vector<std::shared_ptr<fake_socket_handle>> keep_alive; // cannot hold mtx_ while destroying handle!
+    {
+        std::scoped_lock lock(mtx_);
+        control_data_t forwarded;
+        while (_pipe->fetch_data(forwarded)) {
+            if (!forwarded.addresses_) {
+                LOCAL_LOG << "[WARNING] dropping a gated udp datagram with no addresses: only the tcp pipe stores address-less data, "
+                             "so something else is writing into a udp_pipe_rule pipe";
+                continue;
+            }
+            auto const& [src, dst] = *forwarded.addresses_;
+            if (block_udp_messages_[src.address()] || block_udp_messages_[dst.address()]) {
+                LOCAL_LOG << " message from " << src << " to " << dst << " blocked";
+                continue;
+            }
+            if (dst.address().is_multicast()) {
+                route_multicast_datagram(_pipe, forwarded.buffer_, src, dst, lock, pipes, keep_alive);
+                continue;
+            }
+            auto next_pipe = find_next_pipe(_pipe, src, dst, lock, keep_alive);
+            if (next_pipe) {
+                next_pipe->add_data(forwarded);
+                pipes.push_back(next_pipe);
+            } else {
+                deliver_udp_to_peer(forwarded.buffer_, src, dst, shared_handle, lock);
             }
         }
+    }
+    for (auto const& pipe : pipes) {
+        flush_pipe(pipe);
+    }
+}
+
+std::shared_ptr<data_pipe> socket_manager::find_next_pipe(std::shared_ptr<data_pipe> const& _last, boost::asio::ip::udp::endpoint _src,
+                                                          boost::asio::ip::udp::endpoint _dst,
+                                                          [[maybe_unused]] std::scoped_lock<std::mutex> const& _lock,
+                                                          std::vector<std::shared_ptr<fake_socket_handle>>& _keep_alive) const {
+    auto const src_app = resolve_udp_app_unlocked(_src, _keep_alive);
+    auto const dst_app = resolve_udp_app_unlocked(_dst, _keep_alive);
+
+    auto itB = _last == nullptr ? udp_pipe_rules_.begin()
+                                : std::find_if(udp_pipe_rules_.begin(), udp_pipe_rules_.end(),
+                                               [_last](auto const& _rule) { return _last.get() == _rule.pipe_.get(); });
+    if (_last != nullptr && itB != udp_pipe_rules_.end()) {
+        ++itB;
+    }
+
+    if (auto const it = std::find_if(itB, udp_pipe_rules_.end(),
+                                     [&](udp_pipe_rule const& _rule) {
+                                         return matches(_rule.sender_, _src, src_app) && matches(_rule.receiver_, _dst, dst_app);
+                                     });
+        it != udp_pipe_rules_.end()) {
+        return it->pipe_;
+    }
+
+    return nullptr;
+}
+
+std::shared_ptr<data_pipe> socket_manager::find_towards_group_pipe(boost::asio::ip::udp::endpoint const& _src,
+                                                                   boost::asio::ip::udp::endpoint const& _dst,
+                                                                   std::shared_ptr<data_pipe> const& _last,
+                                                                   [[maybe_unused]] std::scoped_lock<std::mutex> const& _lock,
+                                                                   std::vector<std::shared_ptr<fake_socket_handle>>& _keep_alive) const {
+    auto const src_app = resolve_udp_app_unlocked(_src, _keep_alive);
+
+    auto itB = _last == nullptr ? udp_pipe_rules_.begin()
+                                : std::find_if(udp_pipe_rules_.begin(), udp_pipe_rules_.end(),
+                                               [&_last](auto const& _rule) { return _last.get() == _rule.pipe_.get(); });
+    if (_last != nullptr && itB != udp_pipe_rules_.end()) {
+        ++itB;
+    }
+
+    auto const it = std::find_if(itB, udp_pipe_rules_.end(), [&](udp_pipe_rule const& _rule) {
+        if (_rule.receiver_.app_name_) {
+            return false; // per-member rule, not a towards-the-group rule
+        }
+        if (_rule.receiver_.endpoint_ && *_rule.receiver_.endpoint_ != _dst) {
+            return false; // pinned to an unrelated (unicast) endpoint, not this multicast group
+        }
+        return matches(_rule.sender_, _src, src_app);
+    });
+    return it != udp_pipe_rules_.end() ? it->pipe_ : nullptr;
+}
+
+std::shared_ptr<data_pipe> socket_manager::find_member_pipe(std::string const& _app_name, boost::asio::ip::udp::endpoint const& _dst,
+                                                            std::shared_ptr<data_pipe> const& _last,
+                                                            [[maybe_unused]] std::scoped_lock<std::mutex> const& _lock) const {
+    auto itB = _last == nullptr ? udp_pipe_rules_.begin()
+                                : std::find_if(udp_pipe_rules_.begin(), udp_pipe_rules_.end(),
+                                               [&_last](auto const& _rule) { return _last.get() == _rule.pipe_.get(); });
+    if (_last != nullptr && itB != udp_pipe_rules_.end()) {
+        ++itB;
+    }
+
+    auto const it = std::find_if(itB, udp_pipe_rules_.end(), [&](udp_pipe_rule const& _rule) {
+        return !_rule.sender_.endpoint_ && !_rule.sender_.app_name_ && _rule.receiver_.app_name_ && *_rule.receiver_.app_name_ == _app_name
+                && (!_rule.receiver_.endpoint_ || *_rule.receiver_.endpoint_ == _dst);
+    });
+    return it != udp_pipe_rules_.end() ? it->pipe_ : nullptr;
+}
+
+std::optional<std::string> socket_manager::find_rule_receiver_app_name(std::shared_ptr<data_pipe> const& _pipe,
+                                                                       [[maybe_unused]] std::scoped_lock<std::mutex> const& _lock) const {
+    auto const it = std::find_if(udp_pipe_rules_.begin(), udp_pipe_rules_.end(),
+                                 [&](udp_pipe_rule const& _rule) { return _rule.pipe_.get() == _pipe.get(); });
+    return it != udp_pipe_rules_.end() ? it->receiver_.app_name_ : std::nullopt;
+}
+
+void socket_manager::route_multicast_datagram(std::shared_ptr<data_pipe> const& _last, std::vector<unsigned char> const& _buffer,
+                                              boost::asio::ip::udp::endpoint const& _src, boost::asio::ip::udp::endpoint const& _dst,
+                                              std::scoped_lock<std::mutex> const& _lock,
+                                              std::vector<std::shared_ptr<data_pipe>>& _next_pipes,
+                                              std::vector<std::shared_ptr<fake_socket_handle>>& _keep_alive) {
+    // _last's own registered shape tells us, unambiguously, whether it was a towards-the-group rule (any
+    // sender constraint) or a per-member rule (receiver_.app_name_ set) -- no separate state needs to be
+    // threaded through the recursion.
+    auto const member_app_name = _last ? find_rule_receiver_app_name(_last, _lock) : std::nullopt;
+
+    // per-member: keep chaining further rules for the *same* member before delivering for real.
+    if (member_app_name) {
+        if (auto pipe = find_member_pipe(*member_app_name, _dst, _last, _lock); pipe) {
+            control_data_t data{.buffer_ = _buffer, .addresses_ = std::optional<addresses>{{.src_ = _src, .dst_ = _dst}}};
+            pipe->add_data(data);
+            _next_pipes.push_back(pipe);
+            return;
+        }
+        deliver_to_multicast_member(_buffer, _src, _dst, *member_app_name, _keep_alive, _lock);
+        return;
+    }
+
+    // towards-the-group: one combined registration-order chain, exactly like find_next_pipe() for unicast --
+    // a rule's sender constraint (any() or scoped) plays no part in ordering, only when it was registered.
+    if (auto pipe = find_towards_group_pipe(_src, _dst, _last, _lock, _keep_alive); pipe) {
+        control_data_t data{.buffer_ = _buffer, .addresses_ = std::optional<addresses>{{.src_ = _src, .dst_ = _dst}}};
+        pipe->add_data(data);
+        _next_pipes.push_back(pipe);
+        return;
+    }
+
+    // towards-the-group exhausted -- fan out to the group's *current* members (resolved only now, not up
+    // front, so membership changes while the datagram was held are reflected here).
+    fan_out_to_multicast_members(_buffer, _src, _dst, _lock, _keep_alive, _next_pipes);
+}
+
+void socket_manager::fan_out_to_multicast_members(std::vector<unsigned char> const& _buffer, boost::asio::ip::udp::endpoint const& _src,
+                                                  boost::asio::ip::udp::endpoint const& _dst,
+                                                  [[maybe_unused]] std::scoped_lock<std::mutex> const& _lock,
+                                                  std::vector<std::shared_ptr<fake_socket_handle>>& _keep_alive,
+                                                  std::vector<std::shared_ptr<data_pipe>>& _next_pipes) {
+    for (auto const& member : find_multicast_members(_dst.address(), _lock)) {
+        _keep_alive.push_back(member);
+        auto const app_name = member->get_app_name();
+        if (auto pipe = find_member_pipe(app_name, _dst, nullptr, _lock); pipe) {
+            control_data_t data{.buffer_ = _buffer, .addresses_ = std::optional<addresses>{{.src_ = _src, .dst_ = _dst}}};
+            pipe->add_data(data);
+            _next_pipes.push_back(pipe);
+        } else {
+            member->consume(_buffer, _src, _dst);
+        }
+    }
+}
+
+void socket_manager::deliver_to_multicast_member(std::vector<unsigned char> const& _buffer, boost::asio::ip::udp::endpoint const& _src,
+                                                 boost::asio::ip::udp::endpoint const& _dst, std::string const& _app_name,
+                                                 std::vector<std::shared_ptr<fake_socket_handle>>& _keep_alive,
+                                                 std::scoped_lock<std::mutex> const& _lock) {
+    if (auto member = find_multicast_member(_dst.address(), _app_name, _keep_alive, _lock); member) {
+        member->consume(_buffer, _src, _dst);
+    } else {
+        LOCAL_LOG << "multicast member " << _app_name << " no longer present for delivery from " << _src << " to " << _dst;
+    }
+}
+
+bool socket_manager::deliver_udp_to_peer(std::vector<unsigned char> const& _buffer, boost::asio::ip::udp::endpoint _src,
+                                         boost::asio::ip::udp::endpoint _dst, std::shared_ptr<fake_socket_handle>& _shared_handle,
+                                         [[maybe_unused]] std::scoped_lock<std::mutex> const& _lock) {
+    fd_t fd{0};
+    if (auto endpoint_it = endpoint_udp_to_fd_.find(_dst); endpoint_it != endpoint_udp_to_fd_.end()) {
+        fd = endpoint_it->second;
+    }
+    if (auto handle = fd_to_handle_.find(fd); handle != fd_to_handle_.end()) {
+        if (_shared_handle = handle->second.lock(); _shared_handle) {
+            if (auto udp_handle = std::dynamic_pointer_cast<fake_udp_socket_handle>(_shared_handle); udp_handle) {
+                udp_handle->consume(_buffer, _src, _dst);
+                return true;
+            }
+        }
+    }
+    LOCAL_LOG << "Delivery of UDP from" << _src << " to " << _dst << " failed. Destination not found";
+    // if we reach this point -> no corresponding endpoint found -> configuration matters
+    return !react_on_unassigned_udp_port_;
+}
+
+bool socket_manager::deliver_udp_someip(std::vector<unsigned char> const& _buffer, boost::asio::ip::udp::endpoint _src,
+                                        boost::asio::ip::udp::endpoint _dst) {
+    if (_dst.address().is_multicast()) {
+        LOCAL_LOG << " trying to send multicast message from " << _src << " to " << _dst;
+        bool blocked{false};
+        auto const multicast_group = resolve_multicast_group(_src, _dst, blocked);
+        if (blocked) {
+            LOCAL_LOG << " message from " << _src << " to " << _dst << " blocked";
+            return true;
+        }
+
+        for (auto const& handle : multicast_group) {
+            handle->consume(_buffer, _src, _dst);
+        }
+        return true;
     } else {
         LOCAL_LOG << " trying to send unicast message from " << _src << " to " << _dst;
         std::shared_ptr<fake_socket_handle> shared_handle;
         auto lock = std::unique_lock(mtx_);
+        if (block_udp_messages_[_src.address()] || block_udp_messages_[_dst.address()]) {
+            LOCAL_LOG << " message from " << _src << " to " << _dst << " blocked";
+            return !react_on_unassigned_udp_port_;
+        }
         fd_t fd{0};
         if (auto endpoint_it = endpoint_udp_to_fd_.find(_dst); endpoint_it != endpoint_udp_to_fd_.end()) {
             fd = endpoint_it->second;
@@ -916,9 +1260,12 @@ void socket_manager::send_someip(std::vector<unsigned char> const& _buffer, boos
             if (shared_handle = handle->second.lock(); shared_handle) {
                 if (auto udp_handle = std::dynamic_pointer_cast<fake_udp_socket_handle>(shared_handle); udp_handle) {
                     udp_handle->consume(_buffer, _src, _dst);
+                    return true;
                 }
             }
         }
+        // if we reach this point -> no corresponding endpoint found -> configuration matters
+        return !react_on_unassigned_udp_port_;
     }
 }
 
@@ -1007,6 +1354,19 @@ void socket_manager::allow_ip_address_to_external(boost::asio::ip::address _ip, 
             }
         }
     }
+}
+
+void socket_manager::report_spinning_timer(boost::asio::io_context* _io) {
+    std::scoped_lock lck(mtx_);
+    auto const its_name = context_to_name_.find(_io);
+    std::string const its_app = its_name != context_to_name_.end() ? its_name->second : "an unidentified application";
+    LOCAL_LOG << "[ERROR] " << its_app << " keeps re-arming a timer at a deadline that had already passed";
+    spinning_timer_apps_.insert(its_app);
+}
+
+std::set<std::string> socket_manager::spinning_timer_apps() const {
+    std::scoped_lock lck(mtx_);
+    return spinning_timer_apps_;
 }
 
 std::optional<fake_netlink_connector::state_e> socket_manager::extract_state(boost::asio::io_context* _io) {

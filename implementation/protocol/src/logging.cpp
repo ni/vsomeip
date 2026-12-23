@@ -46,10 +46,6 @@ char const* to_string(id_e _id) {
         return "REGISTER_EVENT_ID";
     case protocol::id_e::UNREGISTER_EVENT_ID:
         return "UNREGISTER_EVENT_ID";
-    case protocol::id_e::ID_RESPONSE_ID:
-        return "ID_RESPONSE_ID";
-    case protocol::id_e::ID_REQUEST_ID:
-        return "ID_REQUEST_ID";
     case protocol::id_e::OFFERED_SERVICES_REQUEST_ID:
         return "OFFERED_SERVICES_REQUEST_ID";
     case protocol::id_e::OFFERED_SERVICES_RESPONSE_ID:
@@ -87,7 +83,9 @@ std::ostream& operator<<(std::ostream& _out, id_e _id) {
 }
 
 std::ostream& operator<<(std::ostream& _out, service_data const& _data) {
-    return _out << "[" << hex4(_data.service_) << "." << hex4(_data.instance_) << "." << static_cast<int>(_data.major_version_) << "."
-                << _data.minor_version_ << "]";
+    return _out << "[" << _data.key_ << "." << _data.minor_version_ << "]";
+}
+std::ostream& operator<<(std::ostream& _out, command_header const& _header) {
+    return _out << _header.id_ << " for client 0x" << hex4(_header.client_);
 }
 }

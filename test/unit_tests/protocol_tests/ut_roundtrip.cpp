@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -77,6 +78,16 @@ auto roundtrip(Cmd const& _input) {
         }
         deserialize(out.second, buf.data() + hdr_size, size - hdr_size);
         return out;
+    } else if constexpr (std::is_same_v<assign_client_ack_command_data, Cmd>) {
+        std::pair<command_header, assign_client_ack_data> out;
+        auto buf = send(_input);
+        auto const size = static_cast<uint32_t>(buf.size());
+        auto const hdr_size = deserialize(out.first, buf.data(), size);
+        if (hdr_size == 0) {
+            return out;
+        }
+        deserialize(out.second, buf.data() + hdr_size, size - hdr_size);
+        return out;
     } else if constexpr (std::is_same_v<distribute_security_policies_data, Cmd>) {
         std::pair<command_header, std::vector<std::shared_ptr<policy>>> out;
         auto buf = send(_input);
@@ -116,20 +127,44 @@ TEST(ut_commands_roundtrip, pong_roundtrip) {
 // --- Service commands ---
 
 TEST(ut_commands_roundtrip, offer_service_roundtrip) {
-    auto cmd = create_offer_service_cmd(0x1234, 0xABCD, 0x0001, 0x02, 0x00000003);
+    auto cmd = create_offer_service_cmd(0x1234,
+                                        {.key_ = {.service = 0xABCD, .instance = 0x0001, .major = 0x02}, .minor_version_ = 0x00000003});
     EXPECT_EQ(roundtrip(cmd), cmd);
 }
 
 TEST(ut_commands_roundtrip, stop_offer_service_roundtrip) {
-    auto cmd = create_stop_offer_service_cmd(0x5678, 0x1111, 0x2222, 0x01, 0x00000000);
+    auto cmd = create_stop_offer_service_cmd(
+            0x5678, {.key_ = {.service = 0x1111, .instance = 0x2222, .major = 0x01}, .minor_version_ = 0x00000000});
     EXPECT_EQ(roundtrip(cmd), cmd);
 }
 
 // --- Single-field commands ---
 
 TEST(ut_commands_roundtrip, assign_client_ack_roundtrip) {
-    auto cmd = create_assign_client_ack_cmd(0x0000, 0x04CF);
-    EXPECT_EQ(roundtrip(cmd), cmd);
+    auto cmd = create_assign_client_ack_cmd(0x0000, 0x04CF, 0x1234, {});
+    auto [header, data] = roundtrip(cmd);
+    EXPECT_EQ(header, cmd.header_);
+    EXPECT_EQ(data.assigned_, cmd.payload_.assigned_);
+    EXPECT_EQ(data.session_, cmd.payload_.session_);
+    EXPECT_TRUE(data.policies_.empty());
+}
+
+TEST(ut_commands_roundtrip, assign_client_ack_with_bundled_policies_roundtrip) {
+    std::vector<unsigned char> policy_one{0x01, 0x02, 0x03};
+    std::vector<unsigned char> policy_two{0x04, 0x05, 0x06, 0x07};
+    std::vector<update_security_policy_view> policies{{.update_id_ = 0x11, .policy_ = policy_one},
+                                                      {.update_id_ = 0x22, .policy_ = policy_two}};
+
+    auto cmd = create_assign_client_ack_cmd(0x0000, 0x04CF, 0x1234, policies);
+    auto [header, data] = roundtrip(cmd);
+    EXPECT_EQ(header, cmd.header_);
+    EXPECT_EQ(data.assigned_, cmd.payload_.assigned_);
+    EXPECT_EQ(data.session_, cmd.payload_.session_);
+    ASSERT_EQ(data.policies_.size(), 2u);
+    EXPECT_EQ(data.policies_[0].update_id_, 0x11u);
+    EXPECT_EQ(data.policies_[0].policy_, policy_one);
+    EXPECT_EQ(data.policies_[1].update_id_, 0x22u);
+    EXPECT_EQ(data.policies_[1].policy_, policy_two);
 }
 
 TEST(ut_commands_roundtrip, offered_services_request_roundtrip) {
@@ -145,17 +180,17 @@ TEST(ut_commands_roundtrip, resend_provided_events_roundtrip) {
 // --- Service commands (composite payload) ---
 
 TEST(ut_commands_roundtrip, release_service_roundtrip) {
-    auto cmd = create_release_service_cmd(0x1234, 0xABCD, 0x0001);
+    auto cmd = create_release_service_cmd(0x1234, {.service = 0xABCD, .instance = 0x0001, .major = 0x1});
     EXPECT_EQ(roundtrip(cmd), cmd);
 }
 
 TEST(ut_commands_roundtrip, unregister_event_roundtrip) {
-    auto cmd = create_unregister_event_cmd(0x1234, 0xABCD, 0x0001, 0x4242, true);
+    auto cmd = create_unregister_event_cmd(0x1234, {.service = 0xABCD, .instance = 0x0001, .major = 0x02}, 0x4242, true);
     EXPECT_EQ(roundtrip(cmd), cmd);
 }
 
 TEST(ut_commands_roundtrip, unsubscribe_ack_roundtrip) {
-    auto cmd = create_unsubscribe_ack_cmd(0x1234, 0xABCD, 0x0001, 0x0005, 0x1111);
+    auto cmd = create_unsubscribe_ack_cmd(0x1234, {.service = 0xABCD, .instance = 0x0001, .major = 0x02}, 0x0005, 0x1111);
     EXPECT_EQ(roundtrip(cmd), cmd);
 }
 
@@ -174,33 +209,45 @@ TEST(ut_commands_roundtrip, remove_security_policy_response_roundtrip) {
     EXPECT_EQ(roundtrip(cmd), cmd);
 }
 TEST(ut_commands_roundtrip, subscribe_ack_command) {
-    auto cmd = create_subscribe_ack_cmd(
-            0x1234, {.service_ = 0x98, .instance_ = 0x97, .eventgroup_ = 0x96, .subscriber_ = 0x95, .event_ = 0x94, .pending_id_ = 0x93});
+    auto cmd = create_subscribe_ack_cmd(0x1234,
+                                        {.service_key_ = {.service = 0x98, .instance = 0x97, .major = 0x1},
+                                         .eventgroup_ = 0x96,
+                                         .subscriber_ = 0x95,
+                                         .event_ = 0x94,
+                                         .pending_id_ = 0x93});
     EXPECT_EQ(roundtrip(cmd), cmd);
 }
 TEST(ut_commands_roundtrip, subscribe_nack_command) {
-    auto cmd = create_subscribe_nack_cmd(
-            0x1234,
-            {.service_ = 0x121, .instance_ = 0x122, .eventgroup_ = 0x123, .subscriber_ = 0x124, .event_ = 0x125, .pending_id_ = 0x126});
+    auto cmd = create_subscribe_nack_cmd(0x1234,
+                                         {.service_key_ = {.service = 0x121, .instance = 0x122, .major = 0x13},
+                                          .eventgroup_ = 0x123,
+                                          .subscriber_ = 0x124,
+                                          .event_ = 0x125,
+                                          .pending_id_ = 0x126});
     EXPECT_EQ(roundtrip(cmd), cmd);
 }
 
 TEST(ut_commands_roundtrip, expire_command) {
-    auto cmd = protocol::create_expire_cmd(
-            0x7, subscribe_data{.service_ = 0x1, .instance_ = 0x2, .eventgroup_ = 0x3, .major_ = 0x4, .event_ = 0x5, .pending_id_ = 0x6});
+    auto cmd = protocol::create_expire_cmd(0x7,
+                                           subscribe_data{.service_key_ = {.service = 0x1, .instance = 0x2, .major = 0x4},
+                                                          .eventgroup_ = 0x3,
+                                                          .event_ = 0x5,
+                                                          .pending_id_ = 0x6});
 
     EXPECT_EQ(roundtrip(cmd), cmd);
 }
 TEST(ut_commands_roundtrip, unsubscribe_command) {
-    auto cmd = protocol::create_unsubscribe_cmd(
-            0x14,
-            subscribe_data{.service_ = 0x8, .instance_ = 0x9, .eventgroup_ = 0x10, .major_ = 0x11, .event_ = 0x12, .pending_id_ = 0x13});
+    auto cmd = protocol::create_unsubscribe_cmd(0x14,
+                                                subscribe_data{.service_key_ = {.service = 0x8, .instance = 0x9, .major = 0x11},
+                                                               .eventgroup_ = 0x10,
+                                                               .event_ = 0x12,
+                                                               .pending_id_ = 0x13});
 
     EXPECT_EQ(roundtrip(cmd), cmd);
 }
 TEST(ut_commands_roundtrip, subscribe_command) {
-    auto data =
-            subscribe_data{.service_ = 0x13, .instance_ = 0x42, .eventgroup_ = 0x11, .major_ = 0x12, .event_ = 0x13, .pending_id_ = 0x1};
+    auto data = subscribe_data{
+            .service_key_ = {.service = 0x13, .instance = 0x42, .major = 0x12}, .eventgroup_ = 0x11, .event_ = 0x13, .pending_id_ = 0x1};
 
     std::shared_ptr<debounce_filter_impl_t> no_filter = nullptr;
     std::shared_ptr<debounce_filter_impl_t> no_map = std::make_shared<debounce_filter_impl_t>();
@@ -328,9 +375,9 @@ TEST(ut_commands_roundtrip, distribute_security_policy) {
 TEST(ut_commands_roundtrip, request_service_command) {
     std::vector<protocol::service_data> no{};
     std::vector<protocol::service_data> one{
-            {.service_ = 0x12, .instance_ = 1, .major_version_ = DEFAULT_MAJOR, .minor_version_ = ANY_MINOR}};
-    std::vector<protocol::service_data> many{{.service_ = 0xa, .instance_ = 2, .major_version_ = 1, .minor_version_ = 0},
-                                             {.service_ = 0xb, .instance_ = 3, .major_version_ = 2, .minor_version_ = 1}};
+            {.key_ = {.service = 0x12, .instance = 1, .major = DEFAULT_MAJOR}, .minor_version_ = ANY_MINOR}};
+    std::vector<protocol::service_data> many{{.key_ = {.service = 0xa, .instance = 2, .major = 1}, .minor_version_ = 0},
+                                             {.key_ = {.service = 0xb, .instance = 3, .major = 2}, .minor_version_ = 1}};
 
     for (auto const& payload : {no, one, many}) {
         auto cmd = create_request_service_cmd(0x1, payload);
@@ -343,9 +390,9 @@ TEST(ut_commands_roundtrip, request_service_command) {
 TEST(ut_commands_roundtrip, offered_services_response_cmd) {
     std::vector<protocol::service_data> no{};
     std::vector<protocol::service_data> one{
-            {.service_ = 0x21, .instance_ = 2, .major_version_ = ANY_MAJOR, .minor_version_ = DEFAULT_MINOR}};
-    std::vector<protocol::service_data> many{{.service_ = 0xc, .instance_ = 1, .major_version_ = 1, .minor_version_ = 0},
-                                             {.service_ = 0xd, .instance_ = 2, .major_version_ = 2, .minor_version_ = 1}};
+            {.key_ = {.service = 0x21, .instance = 2, .major = ANY_MAJOR}, .minor_version_ = DEFAULT_MINOR}};
+    std::vector<protocol::service_data> many{{.key_ = {.service = 0xc, .instance = 1, .major = 1}, .minor_version_ = 0},
+                                             {.key_ = {.service = 0xd, .instance = 2, .major = 2}, .minor_version_ = 1}};
 
     for (auto const& payload : {no, one, many}) {
         auto cmd = create_offered_services_response_cmd(0x1, payload);
@@ -357,24 +404,21 @@ TEST(ut_commands_roundtrip, offered_services_response_cmd) {
 
 TEST(ut_commands_roundtrip, register_events_command) {
     std::vector<protocol::register_event_data> no{};
-    std::vector<protocol::register_event_data> one{{.service_ = 0x1234,
-                                                    .instance_ = 0x0001,
+    std::vector<protocol::register_event_data> one{{.service_key_ = {.service = 0x1234, .instance = 0x0001, .major = 0x1},
                                                     .event_ = 0x8001,
                                                     .event_type_ = event_type_e::ET_FIELD,
                                                     .is_provided_ = true,
                                                     .reliability_ = reliability_type_e::RT_RELIABLE,
                                                     .is_cyclic_ = false,
                                                     .eventgroups_ = {0x0010, 0x0020}}};
-    std::vector<protocol::register_event_data> many{{.service_ = 0xaaaa,
-                                                     .instance_ = 0x0002,
+    std::vector<protocol::register_event_data> many{{.service_key_ = {.service = 0xaaaa, .instance = 0x0002, .major = 0x2},
                                                      .event_ = 0x8002,
                                                      .event_type_ = event_type_e::ET_EVENT,
                                                      .is_provided_ = false,
                                                      .reliability_ = reliability_type_e::RT_UNRELIABLE,
                                                      .is_cyclic_ = true,
                                                      .eventgroups_ = {}},
-                                                    {.service_ = 0xbbbb,
-                                                     .instance_ = 0x0003,
+                                                    {.service_key_ = {.service = 0xbbbb, .instance = 0x0003, .major = 0x10},
                                                      .event_ = 0x8003,
                                                      .event_type_ = event_type_e::ET_SELECTIVE_EVENT,
                                                      .is_provided_ = true,
@@ -677,7 +721,7 @@ TEST(ut_commands_roundtrip, routing_info_entry_without_address) {
     routing_info_entry_data entry;
     entry.type_ = routing_info_entry_type_e::RIE_DELETE_SERVICE_INSTANCE;
     entry.client_ = 0x4242;
-    entry.services_.push_back({0x1111, 0x0001, 0x02, 0x00000003});
+    entry.services_.push_back({.key_ = {0x1111, 0x0001, 0x02}, .minor_version_ = 0x00000003});
 
     auto cmd = create_routing_info_cmd(0x1234, {entry});
     EXPECT_EQ(roundtrip(cmd), cmd);
@@ -689,7 +733,7 @@ TEST(ut_commands_roundtrip, routing_info_entry_with_v4_address) {
     entry.client_ = 0x0001;
     entry.address_ = boost::asio::ip::make_address_v4("192.168.0.10");
     entry.port_ = 30509;
-    entry.services_.push_back({0x1234, 0x0001, 0x01, 0x00000000});
+    entry.services_.push_back({.key_ = {0x1234, 0x0001, 0x01}, .minor_version_ = 0x00000000});
 
     auto cmd = create_routing_info_cmd(0x0001, {entry});
     EXPECT_EQ(roundtrip(cmd), cmd);
@@ -701,16 +745,60 @@ TEST(ut_commands_roundtrip, routing_info_multiple_services_and_entries) {
     entry_a.client_ = 0x0010;
     entry_a.address_ = boost::asio::ip::make_address_v4("10.0.0.1");
     entry_a.port_ = 30000;
-    entry_a.services_.push_back({0x0001, 0x0001, 0x01, 0x00000001});
-    entry_a.services_.push_back({0x0002, 0x0002, 0x02, 0x00000002});
+    entry_a.services_.push_back({.key_ = {0x0001, 0x0001, 0x01}, .minor_version_ = 0x00000001});
+    entry_a.services_.push_back({.key_ = {0x0002, 0x0002, 0x02}, .minor_version_ = 0x00000002});
 
     routing_info_entry_data entry_b;
     entry_b.type_ = routing_info_entry_type_e::RIE_DELETE_SERVICE_INSTANCE;
     entry_b.client_ = 0x0020;
-    entry_b.services_.push_back({0x0003, 0x0003, 0x03, 0x00000003});
+    entry_b.services_.push_back({.key_ = {0x0003, 0x0003, 0x03}, .minor_version_ = 0x00000003});
 
     auto cmd = create_routing_info_cmd(0x0001, {entry_a, entry_b});
     EXPECT_EQ(roundtrip(cmd), cmd);
+}
+
+TEST(ut_commands_roundtrip, routing_info_entry_with_credentials) {
+    routing_info_entry_data entry;
+    entry.type_ = routing_info_entry_type_e::RIE_ADD_SERVICE_INSTANCE;
+    entry.client_ = 0x0002;
+    entry.uid_ = 1000;
+    entry.gid_ = 1001;
+    entry.services_.push_back({.key_ = {0x1234, 0x0001, 0x01}, .minor_version_ = 0x00000000});
+
+    auto cmd = create_routing_info_cmd(0x0001, {entry});
+    EXPECT_EQ(roundtrip(cmd), cmd);
+}
+
+// An entry without the credentials section (an IPC_VERSION 3 peer) must be rejected instead of
+// being read as a shorter entry with a garbage services section.
+TEST(ut_commands_roundtrip, routing_info_entry_without_credentials_rejected) {
+    routing_info_entry_data entry;
+    entry.type_ = routing_info_entry_type_e::RIE_ADD_SERVICE_INSTANCE;
+    entry.client_ = 0x4242;
+    entry.uid_ = 4242;
+    entry.gid_ = 4343;
+    entry.services_.push_back({.key_ = {0x1111, 0x0001, 0x02}, .minor_version_ = 0x00000003});
+
+    std::vector<uint8_t> its_buffer(wire_size(entry));
+    serialize(entry, its_buffer.data());
+
+    // Rewrite the buffer into the pre-credentials layout: drop the uid/gid fields that follow the
+    // client-info section and shrink the declared entry size accordingly.
+    constexpr uint32_t its_credentials_size = sizeof(uid_t) + sizeof(gid_t);
+    uint32_t its_entry_size{};
+    uint32_t its_client_size{};
+    std::memcpy(&its_entry_size, its_buffer.data() + 1, sizeof(its_entry_size));
+    std::memcpy(&its_client_size, its_buffer.data() + 1 + sizeof(uint32_t), sizeof(its_client_size));
+    its_entry_size -= its_credentials_size;
+    std::memcpy(its_buffer.data() + 1, &its_entry_size, sizeof(its_entry_size));
+
+    auto const its_credentials_offset = 1 + 2 * sizeof(uint32_t) + its_client_size;
+    ASSERT_GE(its_buffer.size(), its_credentials_offset + its_credentials_size);
+    its_buffer.erase(its_buffer.begin() + static_cast<long>(its_credentials_offset),
+                     its_buffer.begin() + static_cast<long>(its_credentials_offset + its_credentials_size));
+
+    routing_info_entry_data out;
+    EXPECT_EQ(deserialize(out, its_buffer.data(), static_cast<uint32_t>(its_buffer.size())), 0u);
 }
 
 } // namespace vsomeip_v3::protocol

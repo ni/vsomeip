@@ -109,9 +109,45 @@ char const* to_string(vsomeip_v3::sd::entry_type_e _id, ttl_t _ttl) {
 }
 std::string to_string(vsomeip_v3::protocol::service_data const& service) {
     std::stringstream s;
-    s << "[" << hex4(service.service_) << "." << hex4(service.instance_) << ":" << static_cast<int>(service.major_version_) << "."
-      << service.minor_version_ << "]";
+    s << "[" << service.key_ << "." << service.minor_version_ << "]";
     return s.str();
+}
+std::string to_string(vsomeip_v3::protocol::service_key const& key) {
+    std::stringstream s;
+    s << "[" << key << "]";
+    return s.str();
+}
+std::string to_string(vsomeip_v3::protocol::register_event_data const& e) {
+    std::stringstream s;
+    s << to_string(e.service_key_) << " event: " << hex4(e.event_) << ", is_provided: " << std::boolalpha << e.is_provided_
+      << ", eventgroups: [";
+    for (auto const& its_eventgroup : e.eventgroups_) {
+        s << hex4(its_eventgroup) << " ";
+    }
+    s << "]";
+    return s.str();
+}
+std::string to_string(vsomeip_v3::protocol::unregister_event_data const& e) {
+    std::stringstream s;
+    s << to_string(e.service_key_) << " event: " << hex4(e.event_) << ", is_provided: " << std::boolalpha << e.is_provided_;
+    return s.str();
+}
+std::string to_string(vsomeip_v3::protocol::subscribe_data const& s) {
+    std::stringstream out;
+    out << to_string(s.service_key_) << " eventgroup: " << hex4(s.eventgroup_) << ", event: " << hex4(s.event_)
+        << ", pending_id: " << hex4(s.pending_id_);
+    return out.str();
+}
+std::string to_string(vsomeip_v3::protocol::subscribe_answer_data const& s) {
+    std::stringstream out;
+    out << to_string(s.service_key_) << " eventgroup: " << hex4(s.eventgroup_) << ", subscriber: " << hex4(s.subscriber_)
+        << ", event: " << hex4(s.event_) << ", pending_id: " << hex4(s.pending_id_);
+    return out.str();
+}
+std::string to_string(vsomeip_v3::protocol::unsubscribe_ack_data const& s) {
+    std::stringstream out;
+    out << to_string(s.service_key_) << " eventgroup: " << hex4(s.eventgroup_) << ", pending_id: " << hex4(s.pending_id_);
+    return out.str();
 }
 std::string to_string(vsomeip_v3::protocol::routing_info_entry_data const& e) {
     std::stringstream s;
@@ -119,6 +155,7 @@ std::string to_string(vsomeip_v3::protocol::routing_info_entry_data const& e) {
     s << ", client_id: " << hex4(e.client_);
     s << ", address: " << e.address_;
     s << ", port: " << e.port_;
+    s << ", uid/gid: " << e.uid_ << "/" << e.gid_;
     s << ", services: " << to_string(e.services_);
     return s.str();
 }
@@ -132,11 +169,21 @@ std::string to_string(command_message const& c) {
     s << c;
     return s.str();
 }
+std::string to_string(vsomeip_v3::protocol::update_security_policy_data const& u) {
+    std::stringstream s;
+    s << "{ update_id: " << u.update_id_ << ", policy: " << to_string(u.policy_) << " }";
+    return s.str();
+}
+std::string to_string(vsomeip_v3::protocol::assign_client_ack_data const& a) {
+    std::stringstream s;
+    s << "{ assigned: " << hex4(a.assigned_) << ", policies: " << to_string(a.policies_) << " }";
+    return s.str();
+}
 
 std::string to_string(std::shared_ptr<vsomeip_v3::sd::entry_impl> const& e) {
     std::stringstream s;
     s << "{type: " << to_string(e->get_type()) << ", service: " << hex4(e->get_service()) << ", instance: " << hex4(e->get_instance())
-      << ", ttl: " << e->get_ttl() << "}";
+      << ", version: " << static_cast<int>(e->get_major_version()) << ", ttl: " << e->get_ttl() << "}";
 
     return s.str();
 }

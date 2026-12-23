@@ -5,9 +5,7 @@
 
 #pragma once
 
-#include <condition_variable>
-#include <queue>
-#include <thread>
+#include <optional>
 #include <unordered_map>
 
 #include "../include/boardnet_endpoint_host.hpp"
@@ -16,7 +14,9 @@
 #include "../include/local_endpoint.hpp"
 #include "../include/endpoint_definition.hpp"
 #include "../../utility/include/service_instance_map.hpp"
+#include "../../utility/include/async.hpp"
 #include "../../protocol/include/command_types.hpp"
+#include "vsomeip/primitive_types.hpp"
 
 namespace vsomeip_v3 {
 
@@ -31,49 +31,71 @@ public:
                           const std::shared_ptr<configuration>& _configuration);
     ~endpoint_manager_impl();
 
-    std::shared_ptr<boardnet_endpoint> find_or_create_remote_client(service_t _service, instance_t _instance, bool _reliable);
+    // Stores result of comparing a new offer for a known service instance
+    // @see endpoint_manager_impl::is_remote_service_known
+    struct remote_offer_state {
+        bool reliable_known{false};
+        bool unreliable_known{false};
+        bool reliable_removed{false};
+        bool unreliable_removed{false};
+        bool drop_offer{false};
+        bool endpoints_changed{false};
+    };
 
-    void find_or_create_remote_client(service_t _service, instance_t _instance);
-    void start_endpoint(vsomeip_v3::boardnet_endpoint& _endpoint);
+    std::shared_ptr<boardnet_endpoint> find_or_create_remote_client(service_t _service, instance_t _instance, major_version_t _major,
+                                                                    bool _reliable);
+
+    void find_or_create_remote_client(service_t _service, instance_t _instance, major_version_t _major);
     void is_remote_service_known(service_t _service, instance_t _instance, major_version_t _major, minor_version_t _minor,
-                                 const boost::asio::ip::address& _reliable_address, uint16_t _reliable_port, bool& _reliable_known,
-                                 const boost::asio::ip::address& _unreliable_address, uint16_t _unreliable_port, bool& _unreliable_known,
-                                 bool& _drop_offer) const;
-    void add_remote_service_info(service_t _service, instance_t _instance, const std::shared_ptr<endpoint_definition>& _ep_definition);
-    void add_remote_service_info(service_t _service, instance_t _instance,
+                                 const boost::asio::ip::address& _reliable_address, uint16_t _reliable_port,
+                                 const boost::asio::ip::address& _unreliable_address, uint16_t _unreliable_port,
+                                 remote_offer_state& _state) const;
+    void add_remote_service_info(service_t _service, instance_t _instance, major_version_t _major,
+                                 const std::shared_ptr<endpoint_definition>& _ep_definition);
+    void add_remote_service_info(service_t _service, instance_t _instance, major_version_t _major,
                                  const std::shared_ptr<endpoint_definition>& _ep_definition_reliable,
                                  const std::shared_ptr<endpoint_definition>& _ep_definition_unreliable);
-    void clear_remote_service_info(service_t _service, instance_t _instance, bool _reliable);
+    void clear_remote_service_info(service_t _service, instance_t _instance, major_version_t _major, bool _reliable);
 
     std::shared_ptr<boardnet_endpoint> create_server_endpoint(uint16_t _port, bool _reliable, bool _start);
 
     std::shared_ptr<boardnet_endpoint> find_server_endpoint(uint16_t _port, bool _reliable) const;
 
     std::shared_ptr<boardnet_endpoint> find_or_create_server_endpoint(uint16_t _port, bool _reliable, bool _start, service_t _service,
-                                                                      instance_t _instance, bool& _is_found, bool _is_multicast = false);
+                                                                      instance_t _instance, major_version_t _major,
+                                                                      bool _is_multicast = false);
     bool remove_server_endpoint(uint16_t _port, bool _reliable);
 
-    void clear_client_endpoints(service_t _service, instance_t _instance, bool _reliable);
-    void find_or_create_multicast_endpoint(service_t _service, instance_t _instance, const boost::asio::ip::address& _sender,
-                                           const boost::asio::ip::address& _address, uint16_t _port);
-    void clear_multicast_endpoints(service_t _service, instance_t _instance);
+    /**
+     * @brief Stop and drop the client endpoints of a remote service that no other service still uses.
+     *
+     * @param _disconnect the endpoint disconnect that triggered the removal, if any. A lost connection stops the
+     *        endpoint as erroneous; a plain removal (stop offer, TTL expiry, suspend) stops it gracefully.
+     */
+    void clear_client_endpoints(service_t _service, instance_t _instance, major_version_t _major, bool _reliable,
+                                std::optional<disconnect_reason_e> _disconnect);
+    void find_or_create_multicast_endpoint(service_t _service, instance_t _instance, major_version_t _major,
+                                           const boost::asio::ip::address& _sender, const boost::asio::ip::address& _address,
+                                           uint16_t _port);
+
+    void clear_multicast_endpoints(service_t _service, instance_t _instance, major_version_t _major);
 
     bool supports_selective(service_t _service, instance_t _instance) const;
 
     void print_status() const;
 
     bool create_routing_root(std::shared_ptr<local_server>& _root, const transport_protocol_e& _type, bool& _is_socket_activated,
-                             const std::shared_ptr<routing_host>& _host);
+                             const std::shared_ptr<routing_host>& _host, const std::string& _env);
 
-    instance_t find_instance(service_t _service, boardnet_endpoint* const _endpoint) const;
+    [[nodiscard]] bool is_service_known(service_t _service) const;
+    instance_t find_instance(service_t _service, major_version_t _major, boardnet_endpoint* const _endpoint) const;
     instance_t find_instance_multicast(service_t _service, const boost::asio::ip::address& _sender) const;
 
-    bool remove_instance(service_t _service, boardnet_endpoint* const _endpoint);
-    bool remove_instance_multicast(service_t _service, instance_t _instance);
+    bool remove_instance(service_t _service, major_version_t _major, boardnet_endpoint* const _endpoint);
 
     // boardnet_endpoint_host interface
     void on_connect(std::shared_ptr<boardnet_endpoint> _endpoint);
-    void on_disconnect(std::shared_ptr<boardnet_endpoint> _endpoint);
+    void on_disconnect(std::shared_ptr<boardnet_endpoint> _endpoint, disconnect_reason_e _reason);
     bool on_bind_error(std::shared_ptr<boardnet_endpoint> _endpoint, const boost::asio::ip::address& _remote_address, uint16_t _remote_port,
                        uint16_t& _local_port);
 
@@ -86,17 +108,18 @@ public:
     void log_client_states() const;
     void log_server_states() const;
 
-    // add join/leave options
-    void add_multicast_option(const multicast_option_t& _option);
-    std::unordered_set<client_t> get_connected_clients() const;
+    std::unordered_map<client_t, vsomeip_sec_client_t> get_connected_clients() const;
     void suspend();
     void resume();
     void start();
-    void stop();
+    /// The routing endpoints are torn down through their own cleanup handlers, so the teardown is
+    /// not done when this returns: the returned hook completes once it is.
+    /// Flushes every routing endpoint and completes once no routing endpoint remains.
+    /// A flush that overruns is escalated to a cleanup request.
+    async::hook stop();
 
     std::shared_ptr<local_endpoint> find_routing_endpoint(client_t _client) const;
     void remove_routing_endpoint(client_t _client);
-    void clear_routing_endpoints();
 
     /**
      * drops all routing_endpoints having a peer address equal to @param _address
@@ -105,9 +128,17 @@ public:
 
     bool get_guest(client_t _client, boost::asio::ip::address& _address, port_t& _port) const;
 
+    void add_local_routing_endpoint(std::shared_ptr<local_endpoint> _ep);
+
 private:
-    std::shared_ptr<boardnet_endpoint> find_remote_client(service_t _service, instance_t _instance, bool _reliable);
-    std::shared_ptr<boardnet_endpoint> create_remote_client(service_t _service, instance_t _instance, bool _reliable);
+    /// Arms on_routing_endpoints_cleaned_ and drops the pending connections
+    async::hook flush_routing_endpoints();
+    /// Continuation of stop(), once every routing endpoint has been torn down.
+    void finish_stop();
+
+    std::shared_ptr<boardnet_endpoint> find_remote_client(service_t _service, instance_t _instance, major_version_t _major, bool _reliable);
+    std::shared_ptr<boardnet_endpoint> create_remote_client(service_t _service, instance_t _instance, major_version_t _major,
+                                                            bool _reliable);
     std::shared_ptr<boardnet_endpoint> create_client_endpoint(const boost::asio::ip::address& _address, uint16_t _local_port,
                                                               uint16_t _remote_port, bool _reliable);
 
@@ -119,18 +150,13 @@ private:
     // TCP routing root acceptor bound to the configured host address+port; used by guests.
     bool create_local_tcp_acceptor(std::shared_ptr<local_acceptor>& _tcp_acceptor) const;
     void setup_root_server(std::shared_ptr<local_server>& _root, std::shared_ptr<local_acceptor> _acceptor,
-                           const std::shared_ptr<routing_host>& _host);
-
-    // process join/leave options
-    void process_multicast_options();
+                           const std::shared_ptr<routing_host>& _host, const std::string& _env);
 
     bool is_used_endpoint(boardnet_endpoint* const _endpoint) const;
 
-    client_t get_client() const;
-    std::string get_client_host() const;
-
-    void add_local_routing_endpoint(std::shared_ptr<local_endpoint> _ep);
-    void add_local_routing_endpoint_unlocked(client_t _client, const std::shared_ptr<local_endpoint>& _ep);
+    /// @return true if _ep was installed as the live routing endpoint for _client, false if it was
+    /// only queued as pending because an existing endpoint for _client is still being cleaned up.
+    bool add_local_routing_endpoint_unlocked(client_t _client, const std::shared_ptr<local_endpoint>& _ep);
 
 private:
     boost::asio::io_context& io_;
@@ -144,17 +170,18 @@ private:
     bool const is_uds_preferred_;
 
     mutable std::recursive_mutex endpoint_mutex_;
-    // Client endpoints for remote services
-    service_instance_map<std::map<bool, std::shared_ptr<endpoint_definition>>> remote_service_info_;
+    // Client endpoints for remote services -- keyed including major version: two majors of the
+    // same (service, instance), discovered from different remote hosts, must not collapse into a
+    // single tracked endpoint.
+    versioned_service_instance_map<std::map<bool, std::shared_ptr<endpoint_definition>>> remote_service_info_;
 
-    typedef service_instance_map<std::map<bool, std::shared_ptr<boardnet_endpoint>>> remote_services_t;
-    remote_services_t remote_services_;
+    versioned_service_instance_map<std::map<bool, std::shared_ptr<boardnet_endpoint>>> remote_services_;
 
     using client_endpoints_t = std::map<boost::asio::ip::address,
                                         std::map<uint16_t, std::map<bool, std::map<partition_id_t, std::shared_ptr<boardnet_endpoint>>>>>;
     client_endpoints_t client_endpoints_;
 
-    std::map<service_t, std::map<boardnet_endpoint*, instance_t>> service_instances_;
+    std::map<service_t, std::map<major_version_t, std::map<boardnet_endpoint*, instance_t>>> service_instances_;
     std::map<service_t, std::map<boost::asio::ip::address, instance_t>> service_instances_multicast_;
 
     std::map<boost::asio::ip::address, std::map<port_t, std::map<bool, std::set<port_t>>>> used_client_ports_;
@@ -163,20 +190,20 @@ private:
     using server_endpoints_t = std::map<uint16_t, std::map<bool, std::shared_ptr<boardnet_endpoint>>>;
     server_endpoints_t server_endpoints_;
 
-    // Multicast endpoint info (notifications)
-    service_instance_map<std::shared_ptr<endpoint_definition>> multicast_info_;
+    // Multicast endpoint info (notifications), one per subscribed major
+    struct multicast_info_t {
+        std::shared_ptr<endpoint_definition> definition_;
+        boost::asio::ip::address sender_;
+    };
+    versioned_service_instance_map<multicast_info_t> multicast_info_;
     auxiliary_context auxiliary_context_;
-
-    // Socket option processing (join, leave)
-    std::mutex options_mutex_;
-    bool is_processing_options_;
-    std::condition_variable options_condition_;
-    std::queue<multicast_option_t> options_queue_;
-    std::thread options_thread_;
 
     mutable std::mutex routing_endpoint_mtx_;
     std::unordered_map<client_t, std::shared_ptr<local_endpoint>> routing_endpoints_;
     std::unordered_map<client_t, std::shared_ptr<local_endpoint>> pending_routing_endpoints_;
+    // armed by flush_routing_endpoints(), fired by remove_routing_endpoint() once the last routing
+    // endpoint is gone
+    async::trigger on_routing_endpoints_cleaned_;
 };
 
 } // namespace vsomeip_v3

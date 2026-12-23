@@ -29,15 +29,16 @@
 namespace vsomeip_v3 {
 
 local_server::local_server(boost::asio::io_context& _io, std::shared_ptr<local_acceptor> _acceptor,
-                           std::shared_ptr<configuration> _configuration, std::weak_ptr<routing_host> _routing_host,
-                           connection_handler _connection_handler, bool _is_router, std::string _server_host) :
+                           std::shared_ptr<configuration> _configuration, std::weak_ptr<routing_host> _routing_host, bool _is_router,
+                           std::string _server_host) :
     is_router_(_is_router), io_(_io), acceptor_(std::move(_acceptor)), configuration_(std::move(_configuration)),
-    routing_host_(std::move(_routing_host)), connection_handler_(std::move(_connection_handler)), server_host_(std::move(_server_host)) { }
+    routing_host_(std::move(_routing_host)), server_host_(std::move(_server_host)) { }
 
 local_server::~local_server() = default;
 
-void local_server::start() {
+void local_server::start(connection_handler _connection_handler) {
     std::scoped_lock const lock{mtx_};
+    connection_handler_ = std::move(_connection_handler);
     if (state_ == state_e::STARTED) {
         VSOMEIP_WARNING_P << "Rejecting the attempt to start the server when it is already started";
         return;
@@ -53,6 +54,7 @@ void local_server::stop() {
         VSOMEIP_WARNING_P << "Rejecting the attempt to stop the server when it is already stopped";
         return;
     }
+    connection_handler_ = nullptr;
     state_ = state_e::STOPPED;
     ++lc_count_;
     boost::system::error_code ec;
@@ -71,6 +73,7 @@ void local_server::halt() {
         VSOMEIP_WARNING_P << "Rejecting the attempt to stop the server when it is already stopped";
         return;
     }
+    connection_handler_ = nullptr;
     state_ = state_e::HALTED;
     ++lc_count_;
     boost::system::error_code ec;
@@ -139,7 +142,8 @@ void local_server::accept_cbk(boost::system::error_code const& _ec, std::shared_
         }
         if (_ec == boost::asio::error::bad_descriptor) {
             auto log_problem = [mem = this] {
-                VSOMEIP_FATAL_P << "async_accept: Bad descriptors can not be dealt with. Lingering in a very bad state, self: " << mem;
+                VSOMEIP_FATAL << VSOMEIP_LOG_PREFIX << "::accept_cbk: async_accept: Bad descriptors can not be dealt with. "
+                              << "Lingering in a very bad state, self: " << mem;
                 return true;
             };
             log_problem();
@@ -155,11 +159,12 @@ void local_server::accept_cbk(boost::system::error_code const& _ec, std::shared_
                     if (auto self = weak_self.lock(); self) {
                         std::scoped_lock const inner_lock{self->mtx_};
                         if (_lc == self->lc_count_) {
-                            VSOMEIP_INFO_P << "Retrying to accept connections, after debounce, self: " << self.get();
+                            VSOMEIP_INFO << VSOMEIP_LOG_PREFIX << "::accept_cbk(debounce): Retrying to accept connections"
+                                         << ", self: " << self.get();
                             self->start_unlock(_lc);
                         } else {
-                            VSOMEIP_WARNING_P << "Stopping current retry from the lifecycle: " << _lc << ", current lc: " << self->lc_count_
-                                              << ", self: " << self.get();
+                            VSOMEIP_WARNING << VSOMEIP_LOG_PREFIX << "::accept_cbk(debounce): Stopping current retry from lifecycle:" << _lc
+                                            << ", current lc: " << self->lc_count_ << ", self: " << self.get();
                         }
                     }
                     return false;
@@ -221,7 +226,7 @@ void local_server::add_connection(client_t _client, [[maybe_unused]] client_t _e
 
             auto ep = local_endpoint::create_server_ep(
                     local_endpoint_context{io_, configuration_, routing_host_},
-                    local_endpoint_params{_client, rh->get_client(), std::move(_environment), std::move(_socket),
+                    local_endpoint_params{_client, own_client_id_, std::move(_environment), std::move(_socket),
                                           // For TCP sockets use the real peer endpoint directly.
                                           // For UDS, fall back to what the client advertised in assign_client_command.
                                           !peer_endpoint.address().is_unspecified() ? peer_endpoint.address() : _routing_address,
@@ -244,15 +249,19 @@ void local_server::add_connection(client_t _client, [[maybe_unused]] client_t _e
             }
             ep->send(protocol::create_config_cmd(own_client_id_, {{"hostname", server_host_}}));
 
+            // The endpoint is now fully initialized and ready to be handed over to the routing host.
             if (is_router_) {
-                ep->send(protocol::create_assign_client_ack_cmd(VSOMEIP_ROUTING_CLIENT, _client));
                 VSOMEIP_INFO << ss.str();
             }
 
-            // keep the lock acquired to ensure that the endpoint has been transferred.
-            // This is important to ensure that on the block and now drop endpoints
-            // sequence no endpoint is leaked because it was competing for the endpoint mutex
-            connection_handler_(ep);
+            // unlock when calling back into the rmc, to avoid a dead-lock.
+            // That the in-flight endpoint is not leaked during a stop/reconnect
+            // is the responsibility of the connection handler.
+            auto handler = connection_handler_;
+            lock.unlock();
+            if (handler) {
+                handler(ep);
+            }
         } else {
             VSOMEIP_WARNING_P << "Dropping connection from: " << hex4(_client) << ", from former lifecycle: " << _lc_count
                               << ", current lc: " << lc_count_ << ", as routing host is no longer available self: " << this;
@@ -304,9 +313,17 @@ void local_server::tmp_connection::receive_cbk(boost::system::error_code const& 
     while (receive_buffer_->next_message(result)) {
         protocol::command_header its_header{};
         auto parsed_hdr_bytes = protocol::deserialize(its_header, result.message_data_, result.message_size_);
-        if (!parsed_hdr_bytes || its_header.version_ != protocol::IPC_VERSION) {
+        if (!parsed_hdr_bytes) {
             VSOMEIP_ERROR_P << "Deserialization failed, memory: " << utility::dump(result.message_data_, result.message_size_)
                             << " Breaking connection > " << socket_->to_string();
+            socket_->stop(true);
+            return;
+        }
+        if (its_header.version_ != protocol::IPC_VERSION) {
+            VSOMEIP_ERROR_P << "IPC protocol version mismatch: peer uses " << its_header.version_ << ", expected " << protocol::IPC_VERSION
+                            << " (mixed vsomeip versions), command: 0x" << hex2(static_cast<uint8_t>(its_header.id_))
+                            << ", memory: " << utility::dump(result.message_data_, result.message_size_) << " Breaking connection > "
+                            << socket_->to_string();
             socket_->stop(true);
             return;
         }

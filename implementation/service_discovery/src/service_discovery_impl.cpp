@@ -30,6 +30,7 @@
 #include "../include/serviceentry_impl.hpp"
 #include "../include/subscription.hpp"
 #include "../../configuration/include/configuration.hpp"
+#include "../../endpoints/include/abstract_socket_factory.hpp"
 #include "../../endpoints/include/client_endpoint.hpp"
 #include "../../endpoints/include/endpoint_definition.hpp"
 #include "../../endpoints/include/tcp_server_endpoint_impl.hpp"
@@ -40,7 +41,9 @@
 #include "../../routing/include/eventgroupinfo.hpp"
 #include "../../routing/include/serviceinfo.hpp"
 #include "../../utility/include/bithelper.hpp"
+#include "../../utility/include/blocking_guard.hpp"
 #include "../../utility/include/utility.hpp"
+#include "vsomeip/primitive_types.hpp"
 
 namespace vsomeip_v3 {
 
@@ -48,37 +51,42 @@ namespace vsomeip_v3 {
 
 namespace sd {
 
+const char* reliability_to_str(reliability_type_e _type) {
+    switch (_type) {
+    case reliability_type_e::RT_RELIABLE:
+        return "RT_RELIABLE";
+    case reliability_type_e::RT_UNRELIABLE:
+        return "RT_UNRELIABLE";
+    case reliability_type_e::RT_BOTH:
+        return "RT_BOTH";
+    default:
+        return "RT_UNKNOWN";
+    }
+}
+
 service_discovery_impl::service_discovery_impl(service_discovery_host* _host, const std::shared_ptr<configuration>& _configuration) :
     io_(_host->get_io()), host_(_host), configuration_(_configuration), port_(VSOMEIP_SD_DEFAULT_PORT), reliable_(false),
     serializer_(std::make_shared<serializer>(configuration_->get_buffer_shrink_threshold())),
-    deserializer_(std::make_shared<deserializer>(configuration_->get_buffer_shrink_threshold())), ttl_timer_(_host->get_io()),
+    deserializer_(std::make_shared<deserializer>(configuration_->get_buffer_shrink_threshold())), ttl_timer_(io_),
     ttl_timer_runtime_(VSOMEIP_SD_DEFAULT_CYCLIC_OFFER_DELAY / 2), ttl_(VSOMEIP_SD_DEFAULT_TTL),
-    subscription_expiration_timer_(_host->get_io()), offer_debounce_time_(VSOMEIP_SD_DEFAULT_OFFER_DEBOUNCE_TIME),
-    repetitions_base_delay_(VSOMEIP_SD_DEFAULT_REPETITIONS_BASE_DELAY), repetitions_max_(VSOMEIP_SD_DEFAULT_REPETITIONS_MAX),
-    cyclic_offer_delay_(VSOMEIP_SD_DEFAULT_CYCLIC_OFFER_DELAY), offer_debounce_timer_(_host->get_io()),
-    find_initial_debounce_time_(VSOMEIP_SD_INITIAL_FIND_DEBOUNCE_TIME),
+    subscription_expiration_timer_(abstract_socket_factory::get()->create_timer(io_)),
+    offer_debounce_time_(VSOMEIP_SD_DEFAULT_OFFER_DEBOUNCE_TIME), repetitions_base_delay_(VSOMEIP_SD_DEFAULT_REPETITIONS_BASE_DELAY),
+    repetitions_max_(VSOMEIP_SD_DEFAULT_REPETITIONS_MAX), cyclic_offer_delay_(VSOMEIP_SD_DEFAULT_CYCLIC_OFFER_DELAY),
+    offer_debounce_timer_(io_), find_initial_debounce_time_(VSOMEIP_SD_INITIAL_FIND_DEBOUNCE_TIME),
     remaining_find_initial_debounce_reps_(VSOMEIP_SD_INITIAL_FIND_DEBOUNCE_REPS),
-    find_debounce_time_(VSOMEIP_SD_DEFAULT_FIND_DEBOUNCE_TIME), find_debounce_timer_(_host->get_io()), main_phase_timer_(_host->get_io()),
-    is_suspended_(false), must_start_last_msg_received_timer_(true), last_msg_received_timer_(_host->get_io()),
-    last_msg_received_timer_timeout_(VSOMEIP_SD_DEFAULT_CYCLIC_OFFER_DELAY + (VSOMEIP_SD_DEFAULT_CYCLIC_OFFER_DELAY / 10)),
-    suspend_stop_offer_watchdog_{_host->get_io()}, stop_offer_watchdog_time_{VSOMEIP_SD_STOP_OFFER_WATCHDOG_TIME},
-    offers_watchdog_{_host->get_io()}, offers_watchdog_time_{VSOMEIP_SD_OFFERS_WATCHDOG_TIME}, offers_received_after_last_resume_{0},
-    offers_received_{0} {
+    find_debounce_time_(VSOMEIP_SD_DEFAULT_FIND_DEBOUNCE_TIME), find_debounce_timer_(io_), main_phase_timer_(io_), is_suspended_(false),
+    suspend_stop_offer_watchdog_{io_}, stop_offer_watchdog_time_{VSOMEIP_SD_STOP_OFFER_WATCHDOG_TIME}, offers_watchdog_{io_},
+    offers_watchdog_time_{VSOMEIP_SD_OFFERS_WATCHDOG_TIME}, offers_received_after_last_resume_{0}, offers_received_{0},
+    offer_entries_sent_{0}, offer_entries_sent_after_last_resume_{0}, last_multicast_processed_{std::chrono::steady_clock::now()} {
 
     next_subscription_expiration_ = std::chrono::steady_clock::now() + std::chrono::hours(24);
 }
 
 service_discovery_impl::~service_discovery_impl() { }
 
-boost::asio::io_context& service_discovery_impl::get_io() {
-    return io_;
-}
-
 void service_discovery_impl::init() {
     unicast_ = configuration_->get_unicast_address();
     sd_multicast_ = configuration_->get_sd_multicast();
-    boost::system::error_code ec;
-    sd_multicast_address_ = boost::asio::ip::make_address(sd_multicast_, ec);
 
     port_ = configuration_->get_sd_port();
     reliable_ = (configuration_->get_sd_protocol() == "tcp");
@@ -100,7 +108,6 @@ void service_discovery_impl::init() {
 
     ttl_factor_offers_ = configuration_->get_ttl_factor_offers();
     ttl_factor_subscriptions_ = configuration_->get_ttl_factor_subscribes();
-    last_msg_received_timer_timeout_ = cyclic_offer_delay_ + (cyclic_offer_delay_ / 10);
     stop_offer_watchdog_time_ = std::chrono::milliseconds(configuration_->get_sd_stop_offer_watchdog_time());
     if (stop_offer_watchdog_time_ != std::chrono::milliseconds::zero()) {
         VSOMEIP_INFO << "Service Discovery Stop Offer watchdog enabled.";
@@ -132,18 +139,10 @@ void service_discovery_impl::start() {
 
     if (is_suspended_) {
         // make sure to sent out FindService messages after resume
-        std::scoped_lock its_lock(requested_mutex_);
-        for (const auto& [si, req] : requested_) {
-            req->set_sent_counter(0);
-        }
-
-        // rejoin multicast group
-        if (endpoint_ && !reliable_) {
-            auto its_server_endpoint = std::dynamic_pointer_cast<udp_server_endpoint_impl>(endpoint_);
-            if (its_server_endpoint && !its_server_endpoint->is_joined(sd_multicast_)) {
-                VSOMEIP_INFO_P << "Calling its_server_endpoint->join(" << sd_multicast_
-                               << ")  its_server_endpoint = " << its_server_endpoint;
-                its_server_endpoint->join(sd_multicast_);
+        {
+            std::scoped_lock its_lock(requested_mutex_);
+            for (const auto& [si, req] : requested_) {
+                req->set_sent_counter(0);
             }
         }
     }
@@ -154,6 +153,7 @@ void service_discovery_impl::start() {
     }
     if (offers_watchdog_time_ != std::chrono::milliseconds::zero()) {
         offers_received_after_last_resume_ = offers_received_.load();
+        offer_entries_sent_after_last_resume_ = offer_entries_sent_.load();
         offers_watchdog_.cancel();
     }
 
@@ -166,22 +166,16 @@ void service_discovery_impl::start() {
     start_offer_debounce_timer(initial_delay);
     start_find_debounce_timer(initial_delay);
     start_ttl_timer();
-    start_last_msg_received_timer();
 }
 
 void service_discovery_impl::suspend() {
     is_suspended_ = true;
-    stop_last_msg_received_timer();
     stop_ttl_timer();
     stop_find_debounce_timer();
     stop_offer_debounce_timer();
     stop_main_phase_timer();
     offers_watchdog_.cancel();
-    {
-        // FIXME(bruno.ld.silva): Replace with general-purpose service discovery mutex, when available.
-        std::scoped_lock its_session_lock(sessions_received_mutex_);
-        clear_observed_host();
-    }
+    observed_hosts_.clear();
 }
 
 void service_discovery_impl::stop() {
@@ -199,12 +193,10 @@ void service_discovery_impl::stop() {
         std::scoped_lock its_lock(find_repetition_phase_timers_mutex_);
         find_repetition_phase_timers_.clear();
     }
-    {
-        std::scoped_lock its_lock(pending_remote_subscriptions_mutex_);
-        pending_remote_subscriptions_.clear();
-    }
+
     {
         std::scoped_lock its_lock(subscribed_mutex_);
+        pending_remote_subscriptions_.clear();
         subscribed_.clear();
     }
 }
@@ -214,7 +206,11 @@ void service_discovery_impl::request_service(service_t _service, instance_t _ins
     bool state_changed = false;
     {
         std::scoped_lock its_lock(requested_mutex_);
-        auto [it, inserted] = requested_.emplace(service_instance_t{_service, _instance}, std::shared_ptr<request>{});
+        // Keyed including major: two majors of the same (service, instance) are tracked as
+        // separate pending requests, each with its own FindService repetition/debounce state --
+        // otherwise the second request silently no-ops because the (service, instance) slot is
+        // already taken by the first.
+        auto [it, inserted] = requested_.emplace(versioned_service_instance_t{_service, _instance, _major}, std::shared_ptr<request>{});
         if (inserted) {
             it->second = std::make_shared<request>(_major, _minor, _ttl);
             state_changed = true;
@@ -226,33 +222,50 @@ void service_discovery_impl::request_service(service_t _service, instance_t _ins
     }
 }
 
-void service_discovery_impl::release_service(service_t _service, instance_t _instance) {
+void service_discovery_impl::release_service(service_t _service, instance_t _instance, major_version_t _major) {
     bool state_changed = false;
     {
         std::scoped_lock its_lock(requested_mutex_);
-        state_changed = requested_.erase({_service, _instance}) > 0;
+        // Keyed including major: only forget the specific major being released, so a different
+        // client's still-active request for another major of the same (service, instance) keeps
+        // its own FindService repetition/debounce state untouched.
+        if (auto it = requested_.find(versioned_service_instance_t{_service, _instance, _major}); it != requested_.end()) {
+            requested_.erase(it);
+            state_changed = true;
+        }
     }
     if (state_changed) {
-        VSOMEIP_INFO << "RELEASE SD: [" << hex4(_service) << "." << hex4(_instance) << "]";
+        VSOMEIP_INFO << "RELEASE SD: [" << hex4(_service) << "." << hex4(_instance) << ":" << static_cast<int>(_major) << "]";
     }
 }
 
-void service_discovery_impl::reset_request_sent_counter(service_t _service, instance_t _instance) {
+void service_discovery_impl::reset_request_sent_counter(service_t _service, instance_t _instance, major_version_t _major) {
     std::scoped_lock its_lock{requested_mutex_};
-    if (auto find_instance = requested_.find({_service, _instance}); find_instance != requested_.end()) {
-        find_instance->second->set_sent_counter(0);
+    // Only the major whose TTL expired goes back into the FindService repetition phase; another,
+    // still-available major must keep its own "already found" state.
+    if (auto it = requested_.find(versioned_service_instance_t{_service, _instance, _major}); it != requested_.end()) {
+        it->second->set_sent_counter(0);
+    }
+    // Unlike an event, a FindService request may legitimately be made for ANY_MAJOR and is stored
+    // under that key. TTL expiry is always reported for a concrete major, but such a requester cares
+    // about any major disappearing exactly as much as it cared about one appearing.
+    if (auto it = requested_.find(versioned_service_instance_t{_service, _instance, ANY_MAJOR}); it != requested_.end()) {
+        it->second->set_sent_counter(0);
     }
 }
 
-void service_discovery_impl::update_request(service_t _service, instance_t _instance) {
+void service_discovery_impl::update_request(service_t _service, instance_t _instance, major_version_t _major) {
     std::scoped_lock its_lock(requested_mutex_);
-    if (auto find_instance = requested_.find({_service, _instance}); find_instance != requested_.end()) {
-        find_instance->second->set_sent_counter(uint8_t(repetitions_max_ + 1));
+    const auto its_counter = uint8_t(repetitions_max_ + 1);
+    if (auto it = requested_.find(versioned_service_instance_t{_service, _instance, _major}); it != requested_.end()) {
+        it->second->set_sent_counter(its_counter);
     }
-}
-
-std::recursive_mutex& service_discovery_impl::get_subscribed_mutex() {
-    return subscribed_mutex_;
+    // An incoming OfferService carries a concrete major, but it also satisfies a request stored under
+    // ANY_MAJOR -- stop that one's repetition phase too, or it keeps sending redundant Finds for a
+    // service that is already available.
+    if (auto it = requested_.find(versioned_service_instance_t{_service, _instance, ANY_MAJOR}); it != requested_.end()) {
+        it->second->set_sent_counter(its_counter);
+    }
 }
 
 void service_discovery_impl::subscribe(service_t _service, instance_t _instance, eventgroup_t _eventgroup, major_version_t _major,
@@ -265,13 +278,11 @@ void service_discovery_impl::subscribe(service_t _service, instance_t _instance,
     }
 
     std::scoped_lock its_lock(subscribed_mutex_);
-    if (auto found_si = subscribed_.find({_service, _instance}); found_si != subscribed_.end()) {
+    if (auto found_si = subscribed_.find({_service, _instance, _major}); found_si != subscribed_.end()) {
         if (auto found_eventgroup = found_si->second.find(_eventgroup); found_eventgroup != found_si->second.end()) {
-            if (auto its_subscription = found_eventgroup->second; its_subscription->get_major() != _major) {
-                VSOMEIP_ERROR << "Subscriptions to different versions of the same service instance are not supported!";
-            } else if (its_subscription->is_selective()) {
-                if (its_subscription->add_client(_client)) {
-                    its_subscription->set_state(_client, subscription_state_e::ST_NOT_ACKNOWLEDGED);
+            if (auto its_subscription = found_eventgroup->second; its_subscription->is_selective()) {
+                if (its_subscription->add_client(_client, subscription_state_e::ST_NOT_ACKNOWLEDGED)) {
+                    its_subscription->set_stop_subscribe_pending_since(std::chrono::steady_clock::now());
                     send_subscription(its_subscription, _service, _instance, _eventgroup, _client);
                 }
             }
@@ -280,7 +291,7 @@ void service_discovery_impl::subscribe(service_t _service, instance_t _instance,
     }
 
     std::shared_ptr<boardnet_endpoint> its_reliable, its_unreliable;
-    get_subscription_endpoints(_service, _instance, its_reliable, its_unreliable);
+    get_subscription_endpoints(_service, _instance, _major, its_reliable, its_unreliable);
 
     // New subscription
     std::shared_ptr<subscription> its_subscription = create_subscription(_major, _ttl, its_reliable, its_unreliable, _info);
@@ -290,10 +301,9 @@ void service_discovery_impl::subscribe(service_t _service, instance_t _instance,
         return;
     }
 
-    subscribed_[{_service, _instance}][_eventgroup] = its_subscription;
+    subscribed_[{_service, _instance, _major}][_eventgroup] = its_subscription;
 
-    its_subscription->add_client(_client);
-    its_subscription->set_state(_client, subscription_state_e::ST_NOT_ACKNOWLEDGED);
+    its_subscription->add_client(_client, subscription_state_e::ST_NOT_ACKNOWLEDGED);
 
     send_subscription(its_subscription, _service, _instance, _eventgroup, _client);
 }
@@ -351,11 +361,16 @@ void service_discovery_impl::send_subscription(const std::shared_ptr<subscriptio
     }
 }
 
-void service_discovery_impl::get_subscription_endpoints(service_t _service, instance_t _instance,
+void service_discovery_impl::get_subscription_endpoints(service_t _service, instance_t _instance, major_version_t _major,
                                                         std::shared_ptr<boardnet_endpoint>& _reliable,
                                                         std::shared_ptr<boardnet_endpoint>& _unreliable) const {
-    _unreliable = host_->find_or_create_remote_client(_service, _instance, false);
-    _reliable = host_->find_or_create_remote_client(_service, _instance, true);
+    // Always resolve to the concrete major of this subscription -- never ANY_MAJOR. This keeps
+    // endpoint_manager_impl::remote_services_ consistently keyed by a concrete major, so a later
+    // release (which recovers the requester's own possibly-ANY_MAJOR bookkeeping key) can't
+    // silently create a second, independent connection to the same remote service alongside this
+    // one, or leave this one's key ambiguous.
+    _unreliable = host_->find_or_create_remote_client(_service, _instance, _major, false);
+    _reliable = host_->find_or_create_remote_client(_service, _instance, _major, true);
 }
 
 void service_discovery_impl::get_subscription_address(const std::shared_ptr<boardnet_endpoint>& _reliable,
@@ -376,7 +391,8 @@ void service_discovery_impl::get_subscription_address(const std::shared_ptr<boar
     }
 }
 
-void service_discovery_impl::unsubscribe(service_t _service, instance_t _instance, eventgroup_t _eventgroup, client_t _client) {
+void service_discovery_impl::unsubscribe(service_t _service, instance_t _instance, major_version_t _major, eventgroup_t _eventgroup,
+                                         client_t _client) {
     if (is_suspended_) {
         VSOMEIP_WARNING_P << "Ignoring unsubscription from [" << hex4(_service) << "." << hex4(_instance) << "." << hex4(_eventgroup)
                           << "] as we are suspended";
@@ -388,7 +404,7 @@ void service_discovery_impl::unsubscribe(service_t _service, instance_t _instanc
     boost::asio::ip::address its_address;
     {
         std::scoped_lock its_lock(subscribed_mutex_);
-        if (auto found_si = subscribed_.find({_service, _instance}); found_si != subscribed_.end()) {
+        if (auto found_si = subscribed_.find({_service, _instance, _major}); found_si != subscribed_.end()) {
             if (auto found_eventgroup = found_si->second.find(_eventgroup); found_eventgroup != found_si->second.end()) {
                 auto its_subscription = found_eventgroup->second;
                 if (its_subscription->remove_client(_client)) {
@@ -400,21 +416,15 @@ void service_discovery_impl::unsubscribe(service_t _service, instance_t _instanc
                     } else if (its_subscription->is_selective()) {
                         // create a dummy subscription object to unsubscribe
                         // the single client.
-                        auto its_major = its_subscription->get_major();
-
-                        its_subscription = std::make_shared<subscription>();
-                        its_subscription->set_major(its_major);
-                        its_subscription->set_ttl(0);
-                        its_subscription->set_selective(true);
-                        its_subscription->set_endpoint(its_reliable, true);
-                        its_subscription->set_endpoint(its_unreliable, false);
+                        its_subscription = std::make_shared<subscription>(its_subscription->get_major(), true /*is-selective*/, 0,
+                                                                          its_reliable, its_unreliable);
                     }
                 }
 
                 // For selective subscriptions, the client must be added again
                 // to generate the selective option
                 if (its_subscription->is_selective()) {
-                    its_subscription->add_client(_client);
+                    its_subscription->add_client(_client, subscription_state_e::ST_NOT_ACKNOWLEDGED);
                 }
 
                 const reliability_type_e its_reliability_type =
@@ -443,13 +453,10 @@ void service_discovery_impl::unsubscribe(service_t _service, instance_t _instanc
         }
     }
 
-    std::vector<std::shared_ptr<message_impl>> its_messages;
-    its_messages.push_back(its_current_message);
-
-    serialize_and_send(its_messages, its_address);
+    serialize_and_send(its_current_message, its_address);
 }
 
-void service_discovery_impl::unsubscribe_all(service_t _service, instance_t _instance) {
+void service_discovery_impl::unsubscribe_all(service_t _service, instance_t _instance, major_version_t _major) {
     if (is_suspended_) {
         VSOMEIP_WARNING_P << "Ignoring unsubscription from all eventgroups of [" << hex4(_service) << "." << hex4(_instance)
                           << "] as we are suspended";
@@ -461,7 +468,7 @@ void service_discovery_impl::unsubscribe_all(service_t _service, instance_t _ins
 
     {
         std::scoped_lock its_lock(subscribed_mutex_);
-        if (auto found_si = subscribed_.find({_service, _instance}); found_si != subscribed_.end()) {
+        if (auto found_si = subscribed_.find({_service, _instance, _major}); found_si != subscribed_.end()) {
             for (auto& [its_eventgroup_id, its_subscription] : found_si->second) {
                 its_subscription->set_ttl(0);
 
@@ -480,10 +487,73 @@ void service_discovery_impl::unsubscribe_all(service_t _service, instance_t _ins
         }
     }
 
-    std::vector<std::shared_ptr<message_impl>> its_messages;
-    its_messages.push_back(its_current_message);
+    serialize_and_send(its_current_message, its_address);
+}
 
-    serialize_and_send(its_messages, its_address);
+bool service_discovery_impl::unsubscribe_all_if_expired(service_t _service, instance_t _instance, major_version_t _major,
+                                                        const std::shared_ptr<boardnet_endpoint>& _expired_reliable,
+                                                        const std::shared_ptr<boardnet_endpoint>& _expired_unreliable) {
+    auto its_current_message = std::make_shared<message_impl>();
+    boost::asio::ip::address its_address;
+    bool is_offered_again{false};
+
+    {
+        std::scoped_lock its_lock(subscribed_mutex_);
+        // Offers are processed under subscribed_mutex_ (see on_message()), so a re-offer can not re-add the
+        // routing info between this check and the cleanup below.
+        is_offered_again = host_->has_remote_routing_info(_service, _instance, _major);
+        if (is_suspended_) {
+            VSOMEIP_WARNING_P << "Ignoring unsubscription from all eventgroups of [" << hex4(_service) << "." << hex4(_instance)
+                              << "] as we are suspended";
+            return !is_offered_again;
+        }
+        if (auto found_si = subscribed_.find({_service, _instance, _major}); found_si != subscribed_.end()) {
+            for (const auto& [its_eventgroup_id, its_subscription] : found_si->second) {
+                auto its_data = create_expired_stop_subscribe_entry(_service, _instance, its_eventgroup_id, its_subscription,
+                                                                    _expired_reliable, _expired_unreliable);
+                if (its_data.entry_) {
+                    get_subscription_address(_expired_reliable, _expired_unreliable, its_address);
+                    its_current_message->add_entry_data(its_data.entry_, its_data.options_);
+                }
+            }
+            if (is_offered_again) {
+                // The subscriptions already moved to the endpoints of the new offer, only the expired ones are stopped.
+                VSOMEIP_INFO_P << "Keeping subscriptions of [" << hex4(_service) << "." << hex4(_instance) << "." << hex2(_major)
+                               << "] as it has been offered again";
+            } else {
+                found_si->second.clear();
+            }
+        }
+    }
+
+    serialize_and_send(its_current_message, its_address);
+    return !is_offered_again;
+}
+
+entry_data_t service_discovery_impl::create_expired_stop_subscribe_entry(service_t _service, instance_t _instance, eventgroup_t _eventgroup,
+                                                                         const std::shared_ptr<subscription>& _subscription,
+                                                                         const std::shared_ptr<boardnet_endpoint>& _expired_reliable,
+                                                                         const std::shared_ptr<boardnet_endpoint>& _expired_unreliable) {
+    // The subscription may already point to the endpoints of a re-offer (or to none), so stop the ports it was sent
+    // from instead. Unless the routing info of a re-offer uses that port again, as that would stop the new subscription.
+    // This may even be the expired endpoint itself, as a client endpoint stays alive while it is shared with other
+    // services reachable through the same remote port.
+    // Offers are processed under subscribed_mutex_, so no Subscribe can be sent from a port that is not yet in use here.
+    auto is_in_use = [&](const std::shared_ptr<boardnet_endpoint>& _expired, bool _reliable) {
+        if (!_expired) {
+            return false;
+        }
+        const auto its_current = host_->get_remote_client_endpoint(_service, _instance, _subscription->get_major(), _reliable);
+        return its_current && its_current->get_local_port() == _expired->get_local_port();
+    };
+    auto its_expired = std::make_shared<subscription>(_subscription->get_major(), _subscription->is_selective(), 0,
+                                                      is_in_use(_expired_reliable, true) ? nullptr : _expired_reliable,
+                                                      is_in_use(_expired_unreliable, false) ? nullptr : _expired_unreliable);
+    for (const auto& [its_client, _] : _subscription->get_clients()) {
+        its_expired->add_client(its_client, subscription_state_e::ST_NOT_ACKNOWLEDGED);
+    }
+    return create_eventgroup_entry(_service, _instance, _eventgroup, its_expired,
+                                   get_eventgroup_reliability(_service, _instance, _eventgroup, _subscription));
 }
 
 void service_discovery_impl::unsubscribe_all_on_suspend() {
@@ -493,7 +563,8 @@ void service_discovery_impl::unsubscribe_all_on_suspend() {
     {
         std::scoped_lock its_lock(subscribed_mutex_);
         for (auto& [its_si, its_eventgroups] : subscribed_) {
-            const auto& [its_service, its_instance] = its_si;
+            const auto its_service = its_si.service;
+            const auto its_instance = its_si.instance;
             for (auto& [its_eventgroup_id, its_subscription] : its_eventgroups) {
                 boost::asio::ip::address its_address;
                 auto its_current_message = std::make_shared<message_impl>();
@@ -520,12 +591,6 @@ void service_discovery_impl::unsubscribe_all_on_suspend() {
             VSOMEIP_WARNING_P << "Failed to send StopSubscribe to address: " << its_address.first.to_string();
         }
     }
-}
-
-void service_discovery_impl::remove_subscriptions(service_t _service, instance_t _instance) {
-
-    std::scoped_lock its_lock(subscribed_mutex_);
-    subscribed_.erase({_service, _instance});
 }
 
 std::pair<session_t, bool> service_discovery_impl::get_session(const boost::asio::ip::address& _address) {
@@ -672,15 +737,18 @@ void service_discovery_impl::insert_find_entries(std::vector<std::shared_ptr<mes
     }
 }
 
-void service_discovery_impl::insert_offer_entries(std::vector<std::shared_ptr<message_impl>>& _messages, const services_t& _services,
-                                                  bool _ignore_phase) {
-    for (const auto& its_service : _services) {
-        for (const auto& its_instance : its_service.second) {
-            if (!is_suspended_) {
+void service_discovery_impl::insert_offer_entries(std::vector<std::shared_ptr<message_impl>>& _messages,
+                                                  const versioned_services_t& _services, bool _ignore_phase) {
+    if (is_suspended_) {
+        return;
+    }
+    for (const auto& services : _services) {
+        for (const auto& instances : services.second) {
+            for (auto const& majors : instances.second) {
                 // Only insert services that are ready to be offered. A service configured with both
                 // reliable and unreliable endpoints is withheld until BOTH endpoints are up.
-                if ((_ignore_phase || its_instance.second->is_in_mainphase()) && its_instance.second->is_ready_to_offer()) {
-                    insert_offer_service(_messages, its_instance.second);
+                if ((_ignore_phase || majors.second->is_in_mainphase()) && majors.second->is_ready_to_offer()) {
+                    insert_offer_service(_messages, majors.second);
                 }
             }
         }
@@ -691,9 +759,6 @@ bool service_discovery_impl::has_unreceived_field_value(const std::shared_ptr<su
     if (auto its_info = _subscription->get_eventgroupinfo().lock()) {
         for (const auto& its_event : its_info->get_events()) {
             if (its_event->is_field() && !its_event->is_set()) {
-                VSOMEIP_WARNING << "Initial value for field [" << hex4(its_event->get_service()) << "." << hex4(its_event->get_instance())
-                                << "." << hex4(its_info->get_eventgroup()) << "." << hex4(its_event->get_event())
-                                << "] not yet received, will StopSub/Sub in SD";
                 return true;
             }
         }
@@ -765,19 +830,17 @@ entry_data_t service_discovery_impl::create_eventgroup_entry(service_t _service,
             its_entry->set_service(_service);
             its_entry->set_instance(_instance);
             its_entry->set_eventgroup(_eventgroup);
-            its_entry->set_counter(0);
             its_entry->set_major_version(_subscription->get_major());
             its_entry->set_ttl(_subscription->get_ttl());
             its_data.entry_ = its_entry;
 
-            for (const auto its_client : _subscription->get_clients()) {
-                if (_subscription->get_state(its_client) == subscription_state_e::ST_RESUBSCRIBING_NOT_ACKNOWLEDGED) {
+            for (const auto& [_, its_state] : _subscription->get_clients()) {
+                if (its_state == subscription_state_e::ST_RESUBSCRIBING_NOT_ACKNOWLEDGED) {
                     its_other = std::make_shared<eventgroupentry_impl>();
                     its_other->set_type(entry_type_e::STOP_SUBSCRIBE_EVENTGROUP);
                     its_other->set_service(_service);
                     its_other->set_instance(_instance);
                     its_other->set_eventgroup(_eventgroup);
-                    its_other->set_counter(0);
                     its_other->set_major_version(_subscription->get_major());
                     its_other->set_ttl(0);
                     its_data.other_ = its_other;
@@ -810,21 +873,19 @@ entry_data_t service_discovery_impl::create_eventgroup_entry(service_t _service,
                 its_entry->set_service(_service);
                 its_entry->set_instance(_instance);
                 its_entry->set_eventgroup(_eventgroup);
-                its_entry->set_counter(0);
                 its_entry->set_major_version(_subscription->get_major());
                 its_entry->set_ttl(_subscription->get_ttl());
                 its_data.entry_ = its_entry;
             }
 
-            for (const auto its_client : _subscription->get_clients()) {
-                if (_subscription->get_state(its_client) == subscription_state_e::ST_RESUBSCRIBING_NOT_ACKNOWLEDGED) {
+            for (const auto& [_, its_state] : _subscription->get_clients()) {
+                if (its_state == subscription_state_e::ST_RESUBSCRIBING_NOT_ACKNOWLEDGED) {
                     if (!its_other) {
                         its_other = std::make_shared<eventgroupentry_impl>();
                         its_other->set_type(entry_type_e::STOP_SUBSCRIBE_EVENTGROUP);
                         its_other->set_service(_service);
                         its_other->set_instance(_instance);
                         its_other->set_eventgroup(_eventgroup);
-                        its_other->set_counter(0);
                         its_other->set_major_version(_subscription->get_major());
                         its_other->set_ttl(0);
                         its_data.other_ = its_other;
@@ -846,7 +907,11 @@ entry_data_t service_discovery_impl::create_eventgroup_entry(service_t _service,
 
     if (its_entry && _subscription->is_selective()) {
         auto its_selective_option = std::make_shared<selective_option_impl>();
-        its_selective_option->set_clients(_subscription->get_clients());
+        std::set<uint16_t> its_clients;
+        for (const auto& [its_client, _] : _subscription->get_clients()) {
+            its_clients.insert(its_client);
+        }
+        its_selective_option->set_clients(its_clients);
         its_data.options_.push_back(its_selective_option);
     }
 
@@ -862,14 +927,6 @@ void service_discovery_impl::insert_subscription_ack(const std::shared_ptr<remot
                                                      const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl,
                                                      const std::shared_ptr<endpoint_definition>& _target,
                                                      const std::set<client_t>& _clients) {
-    std::scoped_lock its_lock(_acknowledgement->get_mutex());
-    insert_subscription_ack_unlocked(_acknowledgement, _info, _ttl, _target, _clients);
-}
-
-void service_discovery_impl::insert_subscription_ack_unlocked(const std::shared_ptr<remote_subscription_ack>& _acknowledgement,
-                                                              const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl,
-                                                              const std::shared_ptr<endpoint_definition>& _target,
-                                                              const std::set<client_t>& _clients) {
     auto its_message = _acknowledgement->get_current_message();
 
     auto its_service = _info->get_service();
@@ -919,8 +976,6 @@ void service_discovery_impl::insert_subscription_ack_unlocked(const std::shared_
     its_entry->set_instance(its_instance);
     its_entry->set_eventgroup(its_eventgroup);
     its_entry->set_major_version(its_major);
-    its_entry->set_reserved(0);
-    its_entry->set_counter(0);
     // SWS_SD_00315
     its_entry->set_ttl(_ttl);
     if (_ttl > 0) {
@@ -952,34 +1007,17 @@ void service_discovery_impl::insert_subscription_ack_unlocked(const std::shared_
     add_entry_data_to_remote_subscription_ack_msg(_acknowledgement, its_data);
 }
 
-bool service_discovery_impl::send(bool _is_announcing) {
-    std::vector<std::shared_ptr<message_impl>> its_messages;
-    std::shared_ptr<message_impl> its_message;
-
-    if (_is_announcing) {
-        its_message = std::make_shared<message_impl>();
-        its_messages.push_back(its_message);
-
-        std::scoped_lock its_lock(offer_mutex_);
-        services_t its_offers = host_->get_offered_services();
-        insert_offer_entries(its_messages, its_offers, false);
-
-        // Serialize and send
-        return send(its_messages);
-    }
-
-    return false;
-}
-
 // Interface boardnet_endpoint_host
 void service_discovery_impl::on_message(const byte_t* _data, length_t _length, const boost::asio::ip::address& _sender,
                                         bool _is_multicast) {
-    std::scoped_lock its_lock(check_ttl_mutex_);
     std::scoped_lock its_session_lock(sessions_received_mutex_);
     std::scoped_lock its_subscribed_lock(subscribed_mutex_);
 
     // Print KPI on first message from host.
-    observed_host(_sender, _is_multicast);
+    if (!observed_hosts_.observe(_sender, _is_multicast)) {
+        VSOMEIP_INFO << "KPI NET4 First SD " << (_is_multicast ? "multicast" : "unicast") << " message from " << _sender
+                     << ", size=" << _length << ", session=" << hex4(bithelper::read_uint16_be(_data + VSOMEIP_SESSION_POS_MIN));
+    }
 
     if (is_suspended_) {
         return;
@@ -991,13 +1029,7 @@ void service_discovery_impl::on_message(const byte_t* _data, length_t _length, c
     }
 
     if (_is_multicast) {
-        std::scoped_lock its_last_msg_lock{last_msg_received_timer_mutex_};
-        if (0 < last_msg_received_timer_.cancel() || must_start_last_msg_received_timer_) {
-            must_start_last_msg_received_timer_ = false;
-            last_msg_received_timer_.expires_after(last_msg_received_timer_timeout_);
-            last_msg_received_timer_.async_wait(
-                    std::bind(&service_discovery_impl::on_last_msg_received_timer_expired, shared_from_this(), std::placeholders::_1));
-        }
+        last_multicast_processed_ = std::chrono::steady_clock::now();
     }
 
     current_remote_address_ = _sender;
@@ -1014,10 +1046,17 @@ void service_discovery_impl::on_message(const byte_t* _data, length_t _length, c
             VSOMEIP_INFO << "Reboot detected: IP=" << _sender.to_string();
             VSOMEIP_INFO << "Reboot message: " << utility::dump(_data, _length);
 
-            remove_remote_offer_type_by_ip(_sender);
             host_->expire_subscriptions(_sender);
             host_->expire_services(_sender);
-            if (reboot_notification_handler_) {
+            // The teardown above leaves next_subscription_expiration_ on an entry it just removed,
+            // and the SubscribeEventgroup of this same datagram can only ever tighten that value.
+            refresh_subscription_expiration_timer();
+            reboot_notification_handler_t its_reboot_notification_handler;
+            {
+                std::scoped_lock its_lock(handlers_mutex_);
+                its_reboot_notification_handler = reboot_notification_handler_;
+            }
+            if (its_reboot_notification_handler) {
                 ip_address_t ip;
                 if (_sender.is_v4()) {
                     ip.address_.v4_ = _sender.to_v4().to_bytes();
@@ -1026,7 +1065,7 @@ void service_discovery_impl::on_message(const byte_t* _data, length_t _length, c
                     ip.address_.v6_ = _sender.to_v6().to_bytes();
                     ip.is_v4_ = false;
                 }
-                reboot_notification_handler_(ip);
+                invoke_watched(its_reboot_notification_handler, "reboot_notification_handler(" + _sender.to_string() + ")", ip);
             }
         }
 
@@ -1035,7 +1074,7 @@ void service_discovery_impl::on_message(const byte_t* _data, length_t _length, c
             std::stringstream log;
             log << "SD messages lost from " << _sender.to_string() << " to ";
             if (_is_multicast) {
-                log << sd_multicast_address_.to_string();
+                log << sd_multicast_;
             } else {
                 log << unicast_.to_string();
             }
@@ -1060,13 +1099,17 @@ void service_discovery_impl::on_message(const byte_t* _data, length_t _length, c
         bool force_initial_events(false);
 
         bool sd_acceptance_queried(false);
-        expired_ports_t expired_ports;
-        sd_acceptance_state_t accept_state(expired_ports);
+        sd_acceptance_state_t accept_state{false, false};
 
         for (auto iter = its_entries.begin(); iter != its_end; iter++) {
             if (!sd_acceptance_queried) {
                 sd_acceptance_queried = true;
-                if (sd_acceptance_handler_) {
+                sd_acceptance_handler_t its_sd_acceptance_handler;
+                {
+                    std::scoped_lock its_lock(handlers_mutex_);
+                    its_sd_acceptance_handler = sd_acceptance_handler_;
+                }
+                if (its_sd_acceptance_handler) {
                     accept_state.sd_acceptance_required_ = configuration_->is_protected_device(_sender);
                     remote_info_t remote;
                     remote.first_ = ANY_PORT;
@@ -1079,7 +1122,8 @@ void service_discovery_impl::on_message(const byte_t* _data, length_t _length, c
                         remote.ip_.address_.v6_ = _sender.to_v6().to_bytes();
                         remote.ip_.is_v4_ = false;
                     }
-                    accept_state.accept_entries_ = sd_acceptance_handler_(remote);
+                    accept_state.accept_entries_ =
+                            invoke_watched(its_sd_acceptance_handler, "sd_acceptance_handler(" + _sender.to_string() + ")", remote);
                 } else {
                     accept_state.accept_entries_ = true;
                 }
@@ -1109,18 +1153,7 @@ void service_discovery_impl::on_message(const byte_t* _data, length_t _length, c
             }
         }
 
-        {
-            std::scoped_lock its_lock_inner(its_acknowledgement->get_mutex());
-            its_acknowledgement->complete();
-            // TODO: Check the following logic...
-            if (its_acknowledgement->has_subscription()) {
-                update_acknowledgement(its_acknowledgement);
-            } else {
-                if (!its_acknowledgement->is_pending() && !its_acknowledgement->is_done()) {
-                    send_subscription_ack(its_acknowledgement);
-                }
-            }
-        }
+        send_subscription_ack(its_acknowledgement);
 
         // check resubscriptions for validity
         for (auto iter = its_resubscribes.begin(); iter != its_resubscribes.end();) {
@@ -1148,12 +1181,40 @@ void service_discovery_impl::start_offer_watchdog() {
     }
 }
 
+// OfferService entries a message announces, StopOffers excluded.
+static uint32_t count_offer_entries(const message_impl::entries_t& _entries) {
+    uint32_t its_offers{0};
+    for (const auto& its_entry : _entries) {
+        if (its_entry->get_type() == entry_type_e::OFFER_SERVICE && its_entry->get_ttl() > 0) {
+            its_offers++;
+        }
+    }
+    return its_offers;
+}
+
 void service_discovery_impl::sent_messages(const byte_t* _data, length_t _size, const boost::asio::ip::address& _remote_address) {
+    // Record first message KPI.
+    const bool is_multicast = _remote_address.is_unspecified();
+    if (!observed_hosts_.observe(unicast_, is_multicast)) {
+        VSOMEIP_INFO << "KPI NET4 First SD " << (is_multicast ? "multicast" : "unicast") << " message from " << unicast_ << " (self)"
+                     << ", size=" << _size << ", session=" << hex4(bithelper::read_uint16_be(_data + VSOMEIP_SESSION_POS_MIN));
+    }
+
     std::shared_ptr<message_impl> its_message;
     deserialize_data(_data, _size, its_message);
     if (its_message) {
         const message_impl::entries_t& its_entries = its_message->get_entries();
+        const auto its_offers = count_offer_entries(its_entries);
+        const bool is_first_after_resume = its_offers > 0 && offers_received_ == offers_received_after_last_resume_;
+
         check_sent_offers(its_entries, _remote_address);
+
+        if (is_first_after_resume) {
+            VSOMEIP_INFO_P << "First own offer observed after resume via " << (_remote_address.is_unspecified() ? "multicast" : "unicast")
+                           << ", entries=" << its_offers << ", offers_received=" << offers_received_.load();
+        }
+    } else {
+        VSOMEIP_WARNING_P << "Deserialization of own SD message failed, size=" << _size;
     }
 }
 
@@ -1170,7 +1231,7 @@ void service_discovery_impl::check_sent_offers(const message_impl::entries_t& _e
             auto its_instance = (*iter)->get_instance();
             if ((*iter)->get_ttl() > 0) {
                 // Offer service.
-                std::shared_ptr<serviceinfo> its_info = host_->get_offered_service(its_service, its_instance);
+                std::shared_ptr<serviceinfo> its_info = host_->get_offered_service(its_service, its_instance, (*iter)->get_major_version());
                 if (its_info) {
                     offers_received_++;
                 }
@@ -1293,14 +1354,15 @@ void service_discovery_impl::process_serviceentry(std::shared_ptr<serviceentry_i
         }
 
         // stop sending find service in repetition phase
-        update_request(its_service, its_instance);
+        update_request(its_service, its_instance, its_major);
 
         remove_remote_offer_type(its_service, its_instance, its_reliable_address, its_reliable_port, its_unreliable_address,
                                  its_unreliable_port);
-        remove_subscriptions(its_service, its_instance);
+        // erase subscriptions
+        subscribed_.erase({its_service, its_instance, its_major});
         if (!is_suspended_) {
-            host_->del_routing_info(its_service, its_instance, (its_reliable_port != ILLEGAL_PORT), (its_unreliable_port != ILLEGAL_PORT),
-                                    true);
+            host_->del_routing_info(its_service, its_instance, its_major, (its_reliable_port != ILLEGAL_PORT),
+                                    (its_unreliable_port != ILLEGAL_PORT), true);
         }
     }
 }
@@ -1335,19 +1397,6 @@ void service_discovery_impl::process_offerservice_serviceentry(service_t _servic
         return s.str();
     };
 
-    auto reliability_to_str = [](reliability_type_e _type) {
-        switch (_type) {
-        case reliability_type_e::RT_RELIABLE:
-            return "RT_RELIABLE";
-        case reliability_type_e::RT_UNRELIABLE:
-            return "RT_UNRELIABLE";
-        case reliability_type_e::RT_BOTH:
-            return "RT_BOTH";
-        default:
-            return "RT_UNKNOWN";
-        }
-    };
-
     reliability_type_e offer_type = reliability_type_e::RT_UNKNOWN;
     if (_reliable_port != ILLEGAL_PORT && _unreliable_port != ILLEGAL_PORT && !_reliable_address.is_unspecified()
         && !_unreliable_address.is_unspecified()) {
@@ -1373,84 +1422,31 @@ void service_discovery_impl::process_offerservice_serviceentry(service_t _servic
     }
 
     // stop sending find service in repetition phase
-    update_request(_service, _instance);
+    update_request(_service, _instance, _major);
 
-    bool is_reliable_known(false);
-    bool is_unreliable_known(false);
-    bool drop_offer(false);
-    host_->is_remote_service_known(_service, _instance, _major, _minor, _reliable_address, _reliable_port, is_reliable_known,
-                                   _unreliable_address, _unreliable_port, is_unreliable_known, drop_offer);
-
-    if (drop_offer) {
-        VSOMEIP_ERROR_P << "Dropping offer of " << service_address_str() << " due to endpoint mismatch";
+    // return if the registered sd_acceptance handler returned false
+    // and for the provided port sd_acceptance is necessary
+    if (_sd_ac_state.sd_acceptance_required_ && !_sd_ac_state.accept_entries_
+        && (configuration_->is_protected_port(_unreliable_address, _unreliable_port, false)
+            || configuration_->is_protected_port(_reliable_address, _reliable_port, true))) {
+        VSOMEIP_WARNING << "sdi::process_offerservice_serviceentry: Dropping offer of " << service_address_str() << " @ "
+                        << (_reliable_port != ILLEGAL_PORT ? _reliable_address.to_string() : _unreliable_address.to_string())
+                        << " due to no-acceptance";
         return;
     }
 
-    if (_sd_ac_state.sd_acceptance_required_) {
-
-        auto expire_subscriptions_and_services = [this, &service_str, &_sd_ac_state](const boost::asio::ip::address& _address,
-                                                                                     uint16_t _port, bool _reliable) {
-            const auto its_port_pair = std::make_pair(_reliable, _port);
-            if (_sd_ac_state.expired_ports_.count(its_port_pair) == 0) {
-                VSOMEIP_WARNING << "sdi::process_offerservice_serviceentry: Dropping offer of " << service_str() << " @ "
-                                << (_reliable ? "tcp:" : "udp:") << _address.to_string() << ":" << _port << " due to no-acceptance";
-
-                remove_remote_offer_type_by_ip(_address, _port, _reliable);
-                host_->expire_subscriptions(_address, _port, _reliable);
-                host_->expire_services(_address, _port, _reliable);
-                _sd_ac_state.expired_ports_.insert(its_port_pair);
-            }
-        };
-
-        // return if the registered sd_acceptance handler returned false
-        // and for the provided port sd_acceptance is necessary
-        switch (offer_type) {
-        case reliability_type_e::RT_UNRELIABLE:
-            if (!_sd_ac_state.accept_entries_ && configuration_->is_protected_port(_unreliable_address, _unreliable_port, false)) {
-                expire_subscriptions_and_services(_unreliable_address, _unreliable_port, false);
-                return;
-            }
-            break;
-        case reliability_type_e::RT_RELIABLE:
-            if (!_sd_ac_state.accept_entries_ && configuration_->is_protected_port(_reliable_address, _reliable_port, true)) {
-                expire_subscriptions_and_services(_reliable_address, _reliable_port, true);
-                return;
-            }
-            break;
-        case reliability_type_e::RT_BOTH:
-            if (!_sd_ac_state.accept_entries_
-                && (configuration_->is_protected_port(_unreliable_address, _unreliable_port, false)
-                    || configuration_->is_protected_port(_reliable_address, _reliable_port, true))) {
-                expire_subscriptions_and_services(_unreliable_address, _unreliable_port, false);
-                expire_subscriptions_and_services(_reliable_address, _reliable_port, true);
-                return;
-            }
-            break;
-        case reliability_type_e::RT_UNKNOWN:
-        default:
-            break;
-        }
+    // The routing manager evaluates the offer under its lock, everything below acts on that same result. As offers are
+    // processed under subscribed_mutex_, an expiration of the routing info is only cleaned up here once this is done.
+    const auto its_result =
+            host_->add_routing_info(_service, _instance, _major, _minor, _ttl * get_ttl_factor(_service, _instance, ttl_factor_offers_),
+                                    _reliable_address, _reliable_port, _unreliable_address, _unreliable_port);
+    if (its_result.state_.drop_offer) {
+        return;
     }
 
     if (update_remote_offer_type(_service, _instance, offer_type, _reliable_address, _reliable_port, _unreliable_address, _unreliable_port,
-                                 _received_via_multicast)) {
-        VSOMEIP_ERROR_P << "Offer type changed to " << reliability_to_str(offer_type) << " for " << service_address_str();
-
-        // Only update eventgroup reliability type if it was initially unknown
-        auto its_eventgroups = host_->get_subscribed_eventgroups(_service, _instance);
-        for (auto eg : its_eventgroups) {
-            auto its_info = host_->find_eventgroup(_service, _instance, eg);
-            if (its_info) {
-                if (its_info->is_reliability_auto_mode()) {
-                    if (offer_type != reliability_type_e::RT_UNKNOWN && offer_type != its_info->get_reliability()) {
-                        VSOMEIP_ERROR_P << "Eventgroup reliability type changed for eventgroup " << hex4(eg) << ", "
-                                        << service_address_str() << " from " << reliability_to_str(its_info->get_reliability()) << " to "
-                                        << reliability_to_str(offer_type);
-                        its_info->set_reliability(offer_type);
-                    }
-                }
-            }
-        }
+                                 _received_via_multicast, its_result.state_.endpoints_changed)) {
+        update_eventgroup_reliability(_service, _instance, _major, offer_type, service_address_str());
     }
 
     const bool was_previously_offered_by_unicast =
@@ -1459,29 +1455,51 @@ void service_discovery_impl::process_offerservice_serviceentry(service_t _servic
 
     // No need to resubscribe for unicast offers
     if (_received_via_multicast) {
-        if (const auto found_si = subscribed_.find({_service, _instance}); found_si != subscribed_.end()) {
+        if (const auto found_si = subscribed_.find({_service, _instance, _major}); found_si != subscribed_.end()) {
             for (const auto& [its_eventgroup_id, its_subscription] : found_si->second) {
                 std::shared_ptr<boardnet_endpoint> its_reliable, its_unreliable;
-                get_subscription_endpoints(_service, _instance, its_reliable, its_unreliable);
+                // TODO: horrifying - do we really need to lookup-and-set the endpoints for _every_ received offer?!
+                get_subscription_endpoints(_service, _instance, its_subscription->get_major(), its_reliable, its_unreliable);
                 its_subscription->set_endpoint(its_reliable, true);
                 its_subscription->set_endpoint(its_unreliable, false);
-                for (const auto& its_client : its_subscription->get_clients()) {
-                    if (its_subscription->get_state(its_client) == subscription_state_e::ST_ACKNOWLEDGED) {
-                        if (has_unreceived_field_value(its_subscription)) {
-                            its_subscription->set_state(its_client, subscription_state_e::ST_RESUBSCRIBING_NOT_ACKNOWLEDGED);
+                const bool its_field_value_missing = has_unreceived_field_value(its_subscription);
+                std::vector<client_t> its_waiting_clients;
+                // NOTE: we're mutating the subscription state directly
+                for (auto& [its_client, its_state] : its_subscription->get_clients()) {
+                    if (its_state == subscription_state_e::ST_ACKNOWLEDGED) {
+                        if (its_field_value_missing) {
+                            its_state = subscription_state_e::ST_RESUBSCRIBING_NOT_ACKNOWLEDGED;
+                            its_waiting_clients.push_back(its_client);
                         } else {
-                            its_subscription->set_state(its_client, subscription_state_e::ST_RESUBSCRIBING);
+                            its_state = subscription_state_e::ST_RESUBSCRIBING;
                         }
-                    } else if (its_subscription->get_state(its_client) != subscription_state_e::ST_ACKNOWLEDGED
-                               && was_previously_offered_by_unicast) {
-                        its_subscription->set_state(its_client, subscription_state_e::ST_RESUBSCRIBING);
+                    } else if (was_previously_offered_by_unicast) {
+                        its_state = subscription_state_e::ST_RESUBSCRIBING;
                     } else {
-                        VSOMEIP_WARNING_P << "Pending SubAck for client " << hex4(its_client) << " for eventgroup "
-                                          << hex4(its_eventgroup_id) << ", " << service_address_str() << " will resubscribe due to Offer";
-
-                        its_subscription->set_state(its_client, subscription_state_e::ST_RESUBSCRIBING_NOT_ACKNOWLEDGED);
+                        its_state = subscription_state_e::ST_RESUBSCRIBING_NOT_ACKNOWLEDGED;
+                        its_waiting_clients.push_back(its_client);
                     }
                 }
+
+                if (!its_waiting_clients.empty()) {
+                    const auto its_offer_received = std::chrono::steady_clock::now();
+                    const auto its_elapsed = its_offer_received - its_subscription->get_stop_subscribe_pending_since();
+                    if (its_elapsed >= cyclic_offer_delay_ / 2) {
+                        std::stringstream its_clients;
+                        for (const auto its_client : its_waiting_clients) {
+                            its_clients << " " << hex4(its_client);
+                        }
+                        VSOMEIP_WARNING_P << "Sending StopSubscribe/Subscribe for eventgroup [" << hex4(_service) << "." << hex4(_instance)
+                                          << "." << hex4(its_eventgroup_id) << "] due to missing "
+                                          << (its_field_value_missing ? "initial field value" : "SubscribeAck")
+                                          << ", clients:" << its_clients.str();
+                    } else {
+                        for (const auto its_client : its_waiting_clients) {
+                            its_subscription->get_clients().at(its_client) = subscription_state_e::ST_RESUBSCRIBING;
+                        }
+                    }
+                }
+
                 const reliability_type_e its_reliability =
                         get_eventgroup_reliability(_service, _instance, its_eventgroup_id, its_subscription);
 
@@ -1489,39 +1507,48 @@ void service_discovery_impl::process_offerservice_serviceentry(service_t _servic
                     its_data.entry_) {
                     add_entry_data(_resubscribes, its_data);
                 }
-                for (const auto its_client : its_subscription->get_clients()) {
-                    its_subscription->set_state(its_client, subscription_state_e::ST_NOT_ACKNOWLEDGED);
+                for (auto& [_, its_state] : its_subscription->get_clients()) {
+                    its_state = subscription_state_e::ST_NOT_ACKNOWLEDGED;
                 }
             }
         }
     }
 
-    host_->add_routing_info(_service, _instance, _major, _minor, _ttl * get_ttl_factor(_service, _instance, ttl_factor_offers_),
-                            _reliable_address, _reliable_port, _unreliable_address, _unreliable_port, is_reliable_known,
-                            is_unreliable_known);
+    // Needs the offer type and eventgroup reliability updated above.
+    for (const auto& its_endpoint : its_result.connected_endpoints_) {
+        on_endpoint_connected(_service, _instance, _major, its_endpoint);
+    }
+}
+
+void service_discovery_impl::update_eventgroup_reliability(service_t _service, instance_t _instance, major_version_t _major,
+                                                           reliability_type_e _offer_type, const std::string& _service_address) {
+    VSOMEIP_WARNING_P << "Offer type changed [" << hex4(_service) << "." << hex4(_instance) << "." << hex2(_major) << "]";
+    // Only update eventgroup reliability type if it was initially unknown
+    for (auto eg : host_->get_subscribed_eventgroups(_service, _instance, _major)) {
+        auto its_info = host_->find_eventgroup(_service, _instance, _major, eg);
+        if (its_info && its_info->is_reliability_auto_mode()) {
+            if (_offer_type != reliability_type_e::RT_UNKNOWN && _offer_type != its_info->get_reliability()) {
+                VSOMEIP_ERROR_P << "Eventgroup reliability type changed for eventgroup " << hex4(eg) << ", " << _service_address << " from "
+                                << reliability_to_str(its_info->get_reliability()) << " to " << reliability_to_str(_offer_type);
+                its_info->set_reliability(_offer_type);
+            }
+        }
+    }
 }
 
 void service_discovery_impl::process_findservice_serviceentry(service_t _service, instance_t _instance, major_version_t _major,
                                                               minor_version_t _minor, bool _unicast_flag) {
 
-    if (_instance != ANY_INSTANCE) {
-        std::shared_ptr<serviceinfo> its_info = host_->get_offered_service(_service, _instance);
-        if (its_info && its_info->is_ready_to_offer()) {
-            if (_major == ANY_MAJOR || _major == its_info->get_major()) {
-                if (_minor == 0xFFFFFFFF || _minor <= its_info->get_minor()) {
-                    send_uni_or_multicast_offerservice(its_info, _unicast_flag);
-                }
-            }
-        }
-    } else {
-        std::map<instance_t, std::shared_ptr<serviceinfo>> offered_instances = host_->get_offered_service_instances(_service);
-        // send back all available instances
-        for (const auto& found_instance : offered_instances) {
-            auto its_info = found_instance.second;
-            if (its_info->is_ready_to_offer()) {
-                if (_major == ANY_MAJOR || _major == its_info->get_major()) {
-                    if (_minor == 0xFFFFFFFF || _minor <= its_info->get_minor()) {
-                        send_uni_or_multicast_offerservice(its_info, _unicast_flag);
+    auto offered_instances = host_->get_offered_service_instances(_service);
+    // send back all available instances
+    for (const auto& info : offered_instances) {
+        auto const instance = info->get_instance();
+        auto const major = info->get_major();
+        if (_instance == ANY_INSTANCE || _instance == instance) {
+            if (info->is_ready_to_offer()) {
+                if (_major == ANY_MAJOR || _major == major) {
+                    if (_minor == 0xFFFFFFFF || _minor <= info->get_minor()) {
+                        send_uni_or_multicast_offerservice(info, _unicast_flag);
                     }
                 }
             }
@@ -1551,28 +1578,25 @@ void service_discovery_impl::send_multicast_offer_service(const std::shared_ptr<
     send(its_messages);
 }
 
-void service_discovery_impl::on_endpoint_connected(service_t _service, instance_t _instance,
+void service_discovery_impl::on_endpoint_connected(service_t _service, instance_t _instance, major_version_t _major,
                                                    const std::shared_ptr<boardnet_endpoint>& _endpoint) {
 
     // TODO: Simplify this method! It is not clear, why we need to check
     // both endpoints here although the method is always called for a
     // single one.
 
-    std::vector<std::shared_ptr<message_impl>> its_messages;
-    its_messages.push_back(std::make_shared<message_impl>());
-    boost::asio::ip::address its_address;
-
-    std::shared_ptr<boardnet_endpoint> its_dummy;
-    if (_endpoint->is_reliable()) {
-        get_subscription_address(_endpoint, its_dummy, its_address);
-    } else {
-        get_subscription_address(its_dummy, _endpoint, its_address);
-    }
+    // Grouped by destination: two majors of the same (service, instance) are offered by different
+    // hosts, so their entries must not be batched into one message sent to a single address.
+    std::map<boost::asio::ip::address, std::vector<std::shared_ptr<message_impl>>> its_resubscribes;
 
     {
         std::scoped_lock its_lock(subscribed_mutex_);
-        if (const auto found_si = subscribed_.find({_service, _instance}); found_si != subscribed_.end()) {
-            for (const auto& [its_eventgroup_id, its_subscription] : found_si->second) {
+        for (const auto& [its_si, its_eventgroups] : subscribed_) {
+            // The endpoint belongs to _major only; the flags below would resend another major's subscriptions.
+            if (its_si.service != _service || its_si.instance != _instance || its_si.major != _major) {
+                continue;
+            }
+            for (const auto& [its_eventgroup_id, its_subscription] : its_eventgroups) {
                 if (its_subscription) {
                     if (!its_subscription->is_tcp_connection_established() || !its_subscription->is_udp_connection_established()) {
                         const std::shared_ptr<const boardnet_endpoint> its_reliable_endpoint(its_subscription->get_endpoint(true));
@@ -1597,13 +1621,14 @@ void service_discovery_impl::on_endpoint_connected(service_t _service, instance_
 
                             std::shared_ptr<boardnet_endpoint> its_unreliable;
                             std::shared_ptr<boardnet_endpoint> its_reliable;
-                            get_subscription_endpoints(_service, _instance, its_reliable, its_unreliable);
+                            boost::asio::ip::address its_address;
+                            get_subscription_endpoints(_service, _instance, its_subscription->get_major(), its_reliable, its_unreliable);
                             get_subscription_address(its_reliable, its_unreliable, its_address);
 
                             its_subscription->set_endpoint(its_reliable, true);
                             its_subscription->set_endpoint(its_unreliable, false);
-                            for (const auto its_client : its_subscription->get_clients()) {
-                                its_subscription->set_state(its_client, subscription_state_e::ST_NOT_ACKNOWLEDGED);
+                            for (auto& [_, its_state] : its_subscription->get_clients()) {
+                                its_state = subscription_state_e::ST_NOT_ACKNOWLEDGED;
                             }
 
                             const reliability_type_e its_reliability_type =
@@ -1612,6 +1637,10 @@ void service_discovery_impl::on_endpoint_connected(service_t _service, instance_
                                     create_eventgroup_entry(_service, _instance, its_eventgroup_id, its_subscription, its_reliability_type);
 
                             if (its_data.entry_) {
+                                auto& its_messages = its_resubscribes[its_address];
+                                if (its_messages.empty()) {
+                                    its_messages.push_back(std::make_shared<message_impl>());
+                                }
                                 add_entry_data(its_messages, its_data);
                             }
                         }
@@ -1621,7 +1650,9 @@ void service_discovery_impl::on_endpoint_connected(service_t _service, instance_
         }
     }
 
-    serialize_and_send(its_messages, its_address);
+    for (const auto& [its_address, its_messages] : its_resubscribes) {
+        serialize_and_send(its_messages, its_address);
+    }
 }
 
 std::shared_ptr<option_impl> service_discovery_impl::create_ip_option(const boost::asio::ip::address& _address, uint16_t _port,
@@ -1681,7 +1712,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
                                                      bool _is_stop_subscribe_subscribe, bool _force_initial_events,
                                                      const sd_acceptance_state_t& _sd_ac_state) {
 
-    std::set<client_t> its_clients({0}); // maybe overridden for selectives
+    std::set<client_t> its_clients({VSOMEIP_ROUTING_CLIENT}); // maybe overridden for selectives
 
     auto its_sender = _acknowledgement->get_target_address();
     auto its_session = _entry->get_owning_message()->get_session();
@@ -1693,7 +1724,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
     major_version_t its_major = _entry->get_major_version();
     ttl_t its_ttl = _entry->get_ttl();
 
-    auto its_info = host_->find_eventgroup(its_service, its_instance, its_eventgroup);
+    auto its_info = host_->find_eventgroup(its_service, its_instance, its_major, its_eventgroup);
     if (!its_info) {
         if (entry_type_e::SUBSCRIBE_EVENTGROUP == its_type) {
             // We received a subscription for a non-existing eventgroup.
@@ -1709,7 +1740,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
         } else {
             // We received a subscription [n]ack for an eventgroup that does not exist.
             // --> Remove subscription.
-            unsubscribe(its_service, its_instance, its_eventgroup, VSOMEIP_ROUTING_CLIENT);
+            unsubscribe(its_service, its_instance, its_major, its_eventgroup, VSOMEIP_ROUTING_CLIENT);
 
             VSOMEIP_WARNING_P << "Received a SubscribeEventGroup[N]Ack entry for unknown eventgroup from: " << its_sender.to_string()
                               << " for: [" << hex4(its_service) << "." << hex4(its_instance) << "." << hex4(its_eventgroup)
@@ -1824,12 +1855,14 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
                             return;
                         }
 
-                        if (!check_ipv4_address(its_first_address) || 0 == its_first_port) {
+                        if (!check_ipv4_address(its_first_address, its_sender) || 0 == its_first_port) {
                             if (its_ttl > 0) {
                                 insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
                             }
                             VSOMEIP_ERROR_P << "Invalid port or IP address in first IPv4 endpoint option specified! "
-                                            << its_sender.to_string() << " session: " << hex4(its_session);
+                                            << its_sender.to_string() << " session: " << hex4(its_session) << " for: [" << hex4(its_service)
+                                            << "." << hex4(its_instance) << "." << hex4(its_eventgroup)
+                                            << "] option: " << its_first_address.to_string() << ":" << its_first_port;
                             return;
                         }
                     } else if (its_second_port == ILLEGAL_PORT) {
@@ -1844,17 +1877,18 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
                                 insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
                             }
                             VSOMEIP_ERROR_P << "Multiple IPv4 endpoint options of same kind referenced! " << its_sender.to_string()
-                                            << " session: " << hex4(its_session) << its_session
-                                            << " is_second_reliable: " << is_second_reliable;
+                                            << " session: " << hex4(its_session) << " is_second_reliable: " << is_second_reliable;
                             return;
                         }
 
-                        if (!check_ipv4_address(its_second_address) || 0 == its_second_port) {
+                        if (!check_ipv4_address(its_second_address, its_sender) || 0 == its_second_port) {
                             if (its_ttl > 0) {
                                 insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
                             }
                             VSOMEIP_ERROR_P << "Invalid port or IP address in second IPv4 endpoint option specified! "
-                                            << its_sender.to_string() << " session: " << hex4(its_session);
+                                            << its_sender.to_string() << " session: " << hex4(its_session) << " for: [" << hex4(its_service)
+                                            << "." << hex4(its_instance) << "." << hex4(its_eventgroup)
+                                            << "] option: " << its_second_address.to_string() << ":" << its_second_port;
                             return;
                         }
                     } else {
@@ -2003,7 +2037,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
                 handle_eventgroup_subscription_ack(its_service, its_instance, its_eventgroup, its_major, its_ttl, 0, its_clients, _sender,
                                                    its_first_address, its_first_port);
             } else {
-                handle_eventgroup_subscription_nack(its_service, its_instance, its_eventgroup, 0, its_clients);
+                handle_eventgroup_subscription_nack(its_service, its_instance, its_eventgroup, its_major);
             }
         }
     }
@@ -2064,7 +2098,7 @@ void service_discovery_impl::handle_eventgroup_subscription(
     }
 
     if (_ttl > 0) {
-        std::shared_ptr<serviceinfo> its_info = host_->get_offered_service(_service, _instance);
+        std::shared_ptr<serviceinfo> its_info = host_->get_offered_service(_service, _instance, _major);
         bool send_nack = false;
         if (!its_info) {
             VSOMEIP_ERROR_P << "SubNack for " << dump_entry() << " due to unknown service";
@@ -2102,7 +2136,7 @@ void service_discovery_impl::handle_eventgroup_subscription(
             if (_is_first_reliable) { // tcp unicast
                 its_reliable = its_subscriber;
                 // check if TCP connection is established by client
-                if (_ttl > 0 && !is_tcp_connected(_service, _instance, its_reliable)) {
+                if (_ttl > 0 && !is_tcp_connected(_service, _instance, _major, its_reliable)) {
                     insert_subscription_ack(_acknowledgement, _info, 0, nullptr, _clients);
                     VSOMEIP_ERROR_P << "SubNack for " << dump_entry() << " due to missing TCP connection to "
                                     << its_reliable->get_address().to_string() << ":" << its_reliable->get_port();
@@ -2118,7 +2152,7 @@ void service_discovery_impl::handle_eventgroup_subscription(
             if (_is_second_reliable) { // tcp unicast
                 its_reliable = its_subscriber;
                 // check if TCP connection is established by client
-                if (_ttl > 0 && !is_tcp_connected(_service, _instance, its_reliable)) {
+                if (_ttl > 0 && !is_tcp_connected(_service, _instance, _major, its_reliable)) {
                     insert_subscription_ack(_acknowledgement, _info, 0, nullptr, _clients);
                     VSOMEIP_ERROR_P << "SubNack for " << dump_entry() << " due to missing TCP connection to "
                                     << its_reliable->get_address().to_string() << ":" << its_reliable->get_port();
@@ -2150,53 +2184,35 @@ void service_discovery_impl::handle_eventgroup_subscription(
 
     if (its_subscriber) {
         // Create subscription object
-        auto its_subscription = std::make_shared<remote_subscription>();
-        its_subscription->set_eventgroupinfo(_info);
-        its_subscription->set_subscriber(its_subscriber);
-        its_subscription->set_reliable(its_reliable);
-        its_subscription->set_unreliable(its_unreliable);
+        auto its_subscription = std::make_shared<remote_subscription>(
+                _info, _force_initial_events, _ttl ? _ttl * get_ttl_factor(_service, _instance, ttl_factor_subscriptions_) : 0,
+                its_subscriber, its_reliable, its_unreliable);
         its_subscription->reset(_clients);
 
         if (_ttl == 0) { // --> unsubscribe
-            its_subscription->set_ttl(0);
             if (!_is_stop_subscribe_subscribe) {
-                std::scoped_lock its_lock(_acknowledgement->get_mutex(), pending_remote_subscriptions_mutex_);
                 pending_remote_subscriptions_[its_subscription] = _acknowledgement;
                 _acknowledgement->add_subscription(its_subscription);
-                host_->on_remote_unsubscribe(its_subscription);
+                host_->on_inbound_unsubscribe(its_subscription);
             }
             return;
         }
 
-        if (_force_initial_events) {
-            its_subscription->set_force_initial_events(true);
-        }
-        its_subscription->set_ttl(_ttl * get_ttl_factor(_service, _instance, ttl_factor_subscriptions_));
+        pending_remote_subscriptions_[its_subscription] = _acknowledgement;
+        _acknowledgement->add_subscription(its_subscription);
 
-        {
-            std::scoped_lock its_lock(_acknowledgement->get_mutex(), pending_remote_subscriptions_mutex_);
-            pending_remote_subscriptions_[its_subscription] = _acknowledgement;
-            _acknowledgement->add_subscription(its_subscription);
-        }
-
-        host_->on_remote_subscribe(
-                its_subscription,
-                std::bind(&service_discovery_impl::update_remote_subscription, shared_from_this(), std::placeholders::_1));
+        host_->on_inbound_subscribe(its_subscription);
     }
 }
 
 void service_discovery_impl::handle_eventgroup_subscription_nack(service_t _service, instance_t _instance, eventgroup_t _eventgroup,
-                                                                 uint8_t _counter, const std::set<client_t>& _clients) {
-    (void)_counter;
+                                                                 major_version_t _major) {
 
-    std::scoped_lock its_lock(subscribed_mutex_);
-    if (auto found_si = subscribed_.find({_service, _instance}); found_si != subscribed_.end()) {
+    if (auto found_si = subscribed_.find({_service, _instance, _major}); found_si != subscribed_.end()) {
         if (auto found_eventgroup = found_si->second.find(_eventgroup); found_eventgroup != found_si->second.end()) {
             auto its_subscription = found_eventgroup->second;
-            for (const auto its_client : _clients) {
-                host_->on_subscribe_nack(its_client, _service, _instance, _eventgroup, true, PENDING_SUBSCRIPTION_ID);
-            }
-
+            // Don't inform clients - a NACK can be transient, and the restart below already
+            // drives resubscription; reporting it as a failure to the client would be premature.
             if (!its_subscription->is_selective()) {
                 auto its_reliable = its_subscription->get_endpoint(true);
                 if (its_reliable) {
@@ -2211,30 +2227,29 @@ void service_discovery_impl::handle_eventgroup_subscription_ack(service_t _servi
                                                                 major_version_t _major, ttl_t _ttl, uint8_t _counter,
                                                                 const std::set<client_t>& _clients, const boost::asio::ip::address& _sender,
                                                                 const boost::asio::ip::address& _address, uint16_t _port) {
-    (void)_major;
     (void)_ttl;
     (void)_counter;
 
-    std::scoped_lock its_lock(subscribed_mutex_);
-    if (auto found_si = subscribed_.find({_service, _instance}); found_si != subscribed_.end()) {
+    if (auto found_si = subscribed_.find({_service, _instance, _major}); found_si != subscribed_.end()) {
         if (auto found_eventgroup = found_si->second.find(_eventgroup); found_eventgroup != found_si->second.end()) {
             for (const auto its_client : _clients) {
-                if (found_eventgroup->second->get_state(its_client) == subscription_state_e::ST_NOT_ACKNOWLEDGED) {
-                    found_eventgroup->second->set_state(its_client, subscription_state_e::ST_ACKNOWLEDGED);
-                    host_->on_subscribe_ack(its_client, _service, _instance, _eventgroup, ANY_EVENT, PENDING_SUBSCRIPTION_ID);
+                auto itr = found_eventgroup->second->get_clients().find(its_client);
+                if (itr != found_eventgroup->second->get_clients().end() && itr->second == subscription_state_e::ST_NOT_ACKNOWLEDGED) {
+                    itr->second = subscription_state_e::ST_ACKNOWLEDGED;
+                    host_->on_ack_outbound_subscribe(its_client, _service, _instance, _major, _eventgroup);
                 }
             }
             if (_address.is_multicast()) {
-                host_->on_subscribe_ack_with_multicast(_service, _instance, _sender, _address, _port);
+                host_->on_ack_outbound_subscribe_with_multicast(_service, _instance, _major, _sender, _address, _port);
             }
         }
     }
 }
 
-bool service_discovery_impl::is_tcp_connected(service_t _service, instance_t _instance,
+bool service_discovery_impl::is_tcp_connected(service_t _service, instance_t _instance, major_version_t _major,
                                               const std::shared_ptr<endpoint_definition>& its_endpoint) {
     bool is_connected = false;
-    std::shared_ptr<serviceinfo> its_info = host_->get_offered_service(_service, _instance);
+    std::shared_ptr<serviceinfo> its_info = host_->get_offered_service(_service, _instance, _major);
     if (its_info) {
         // get reliable server endpoint
         auto its_reliable_server_endpoint = std::dynamic_pointer_cast<tcp_server_endpoint_impl>(its_info->get_endpoint(true));
@@ -2256,6 +2271,7 @@ bool service_discovery_impl::send(const std::vector<std::shared_ptr<message_impl
             m->set_reboot_flag(its_session.second);
             if (host_->send_notification(VSOMEIP_SD_CLIENT, m, true)) {
                 increment_session(unicast_);
+                offer_entries_sent_ += count_offer_entries(m->get_entries());
             }
         } else {
             its_result = false;
@@ -2279,6 +2295,7 @@ bool service_discovery_impl::serialize_and_send(const std::vector<std::shared_pt
                     if (host_->send_via_sd(endpoint_definition::get(_address, port_, reliable_, m->get_service(), m->get_instance()),
                                            serializer_->get_data(), serializer_->get_size(), port_)) {
                         increment_session(_address);
+                        offer_entries_sent_ += count_offer_entries(m->get_entries());
                     }
                 } else {
                     VSOMEIP_ERROR_P << "Serialization failed!";
@@ -2291,6 +2308,28 @@ bool service_discovery_impl::serialize_and_send(const std::vector<std::shared_pt
         }
     }
     return its_result;
+}
+
+bool service_discovery_impl::serialize_and_send(const std::shared_ptr<message_impl>& _message, const boost::asio::ip::address& _address) {
+    if (_address.is_unspecified() || !_message->has_entry()) {
+        return false;
+    }
+    std::scoped_lock its_lock(serialize_mutex_);
+    std::pair<session_t, bool> its_session = get_session(_address);
+    _message->set_session(its_session.first);
+    _message->set_reboot_flag(its_session.second);
+    if (serializer_->serialize(_message.get())) {
+        if (host_->send_via_sd(endpoint_definition::get(_address, port_, reliable_, _message->get_service(), _message->get_instance()),
+                               serializer_->get_data(), serializer_->get_size(), port_)) {
+            increment_session(_address);
+        }
+    } else {
+        VSOMEIP_ERROR_P << "Serialization failed!";
+        serializer_->reset();
+        return false;
+    }
+    serializer_->reset();
+    return true;
 }
 
 void service_discovery_impl::start_ttl_timer(int _shift) {
@@ -2320,13 +2359,10 @@ void service_discovery_impl::stop_ttl_timer() {
 void service_discovery_impl::check_ttl(const boost::system::error_code& _error) {
     if (!_error) {
         int timeout{0};
-        {
-            std::unique_lock its_lock(check_ttl_mutex_, std::try_to_lock);
-            if (its_lock.owns_lock()) {
-                host_->update_routing_info(ttl_timer_runtime_);
-            } else {
-                timeout = VSOMEIP_MINIMUM_CHECK_TTL_TIMEOUT;
-            }
+        // Skipped while the routing manager modifies its routing info, e.g. while an offer is being added.
+        // A ttl check may thus run in between the entries of one SD message.
+        if (!host_->update_routing_info(ttl_timer_runtime_)) {
+            timeout = VSOMEIP_MINIMUM_CHECK_TTL_TIMEOUT;
         }
         start_ttl_timer(timeout);
     }
@@ -2374,8 +2410,8 @@ void service_discovery_impl::start_subscription_expiration_timer() {
 }
 
 void service_discovery_impl::start_subscription_expiration_timer_unlocked() {
-    subscription_expiration_timer_.expires_at(next_subscription_expiration_);
-    subscription_expiration_timer_.async_wait(
+    subscription_expiration_timer_->expires_at(next_subscription_expiration_);
+    subscription_expiration_timer_->async_wait(
             std::bind(&service_discovery_impl::expire_subscriptions, shared_from_this(), std::placeholders::_1));
 }
 
@@ -2385,17 +2421,24 @@ void service_discovery_impl::stop_subscription_expiration_timer() {
 }
 
 void service_discovery_impl::stop_subscription_expiration_timer_unlocked() {
-    subscription_expiration_timer_.cancel();
+    subscription_expiration_timer_->cancel();
+}
+
+void service_discovery_impl::refresh_subscription_expiration_timer() {
+    const std::chrono::steady_clock::time_point its_next = host_->expire_subscriptions(false);
+    std::scoped_lock its_lock(subscription_expiration_timer_mutex_);
+    next_subscription_expiration_ = its_next;
+    start_subscription_expiration_timer_unlocked();
 }
 
 void service_discovery_impl::expire_subscriptions(const boost::system::error_code& _error) {
     if (!_error) {
-        next_subscription_expiration_ = host_->expire_subscriptions(false);
-        start_subscription_expiration_timer();
+        refresh_subscription_expiration_timer();
     }
 }
 
-bool service_discovery_impl::check_ipv4_address(const boost::asio::ip::address& its_address) const {
+bool service_discovery_impl::check_ipv4_address(const boost::asio::ip::address& its_address,
+                                                const boost::asio::ip::address& _sender) const {
     // Check unallowed ipv4 address
     bool is_valid = true;
 
@@ -2405,7 +2448,8 @@ bool service_discovery_impl::check_ipv4_address(const boost::asio::ip::address& 
 
     // same address as unicast address of DUT not allowed
     if (its_unicast_address == endpoint_address) {
-        VSOMEIP_ERROR << "Subscriber's IP address is same as host's address! : " << its_address;
+        VSOMEIP_ERROR_P << "Subscriber's IP address is same as host's address! endpoint option: " << its_address << ", host: " << unicast_
+                        << ", sent by: " << _sender;
         is_valid = false;
     } else {
         const uint32_t self = bithelper::read_uint32_be(&its_unicast_address[0]);
@@ -2413,7 +2457,8 @@ bool service_discovery_impl::check_ipv4_address(const boost::asio::ip::address& 
         const uint32_t netmask = bithelper::read_uint32_be(&its_netmask[0]);
 
         if ((self & netmask) != (remote & netmask)) {
-            VSOMEIP_ERROR << "Subscriber's IP isn't in the same subnet as host's IP: " << its_address;
+            VSOMEIP_ERROR_P << "Subscriber's IP isn't in the same subnet as host's IP! endpoint option: " << its_address
+                            << ", host: " << unicast_ << ", netmask: " << configuration_->get_netmask() << ", sent by: " << _sender;
             is_valid = false;
         }
     }
@@ -2421,21 +2466,23 @@ bool service_discovery_impl::check_ipv4_address(const boost::asio::ip::address& 
 }
 
 void service_discovery_impl::offer_service(const std::shared_ptr<serviceinfo>& _info) {
-    service_t its_service = _info->get_service();
-    service_t its_instance = _info->get_instance();
+    service_t service = _info->get_service();
+    instance_t instance = _info->get_instance();
+    major_version_t major_version = _info->get_major();
 
     std::scoped_lock its_lock(collected_offers_mutex_);
     // check if offer is in map
     bool found(false);
-    const auto its_service_it = collected_offers_.find(its_service);
-    if (its_service_it != collected_offers_.end()) {
-        const auto its_instance_it = its_service_it->second.find(its_instance);
-        if (its_instance_it != its_service_it->second.end()) {
-            found = true;
+    if (auto const service_it = collected_offers_.find(service); service_it != collected_offers_.end()) {
+
+        if (auto const instance_it = service_it->second.find(instance); instance_it != service_it->second.end()) {
+            if (auto const major_it = instance_it->second.find(major_version); major_it != instance_it->second.end()) {
+                found = true;
+            }
         }
     }
     if (!found) {
-        collected_offers_[its_service][its_instance] = _info;
+        collected_offers_[service][instance][major_version] = _info;
     }
 }
 
@@ -2499,7 +2546,7 @@ void service_discovery_impl::on_find_debounce_timer_expired(const boost::system:
     std::chrono::milliseconds its_delay(repetitions_base_delay_);
     uint8_t its_repetitions(1);
 
-    auto its_timer = std::make_shared<boost::asio::steady_timer>(host_->get_io());
+    auto its_timer = std::make_shared<boost::asio::steady_timer>(io_);
     {
         std::scoped_lock its_lock(find_repetition_phase_timers_mutex_);
         find_repetition_phase_timers_[its_timer] = repetition_phase_finds;
@@ -2532,7 +2579,7 @@ void service_discovery_impl::on_offer_debounce_timer_expired(const boost::system
     }
 
     // Copy the accumulated offers of the initial wait phase
-    services_t repetition_phase_offers;
+    versioned_services_t repetition_phase_offers;
     bool new_offers(false);
     {
         std::vector<services_t::iterator> non_someip_services;
@@ -2573,7 +2620,7 @@ void service_discovery_impl::on_offer_debounce_timer_expired(const boost::system
         its_repetitions = 0;
     }
 
-    auto its_timer = std::make_shared<boost::asio::steady_timer>(host_->get_io());
+    auto its_timer = std::make_shared<boost::asio::steady_timer>(io_);
 
     {
         std::scoped_lock its_lock(repetition_phase_timers_mutex_);
@@ -2678,11 +2725,12 @@ void service_discovery_impl::move_offers_into_main_phase(const std::shared_ptr<b
     // HINT: make sure to lock the repetition_phase_timers_mutex_ before calling
     // this function set flag on all serviceinfos bound to this timer that they
     // will be included in the cyclic offers from now on
-    const auto its_timer = repetition_phase_timers_.find(_timer);
-    if (its_timer != repetition_phase_timers_.end()) {
-        for (const auto& its_service : its_timer->second) {
-            for (const auto& its_instance : its_service.second) {
-                its_instance.second->set_is_in_mainphase(true);
+    if (const auto timer = repetition_phase_timers_.find(_timer); timer != repetition_phase_timers_.end()) {
+        for (const auto& services : timer->second) {
+            for (const auto& instances : services.second) {
+                for (const auto& majors : instances.second) {
+                    majors.second->set_is_in_mainphase(true);
+                }
             }
         }
         repetition_phase_timers_.erase(_timer);
@@ -2690,48 +2738,41 @@ void service_discovery_impl::move_offers_into_main_phase(const std::shared_ptr<b
 }
 
 void service_discovery_impl::stop_offer_service(const std::shared_ptr<serviceinfo>& _info) {
-    std::scoped_lock its_lock(offer_mutex_);
+    std::scoped_lock offer_lock(offer_mutex_);
     _info->set_ttl(0);
-    const service_t its_service = _info->get_service();
-    const instance_t its_instance = _info->get_instance();
+    service_t const service = _info->get_service();
+    instance_t const instance = _info->get_instance();
+    major_version_t const major = _info->get_major();
     bool stop_offer_required(false);
-    // Delete from initial phase offers
-    {
-        std::scoped_lock its_lock_inner(collected_offers_mutex_);
-        if (collected_offers_.size()) {
-            auto its_service_it = collected_offers_.find(its_service);
-            if (its_service_it != collected_offers_.end()) {
-                auto its_instance_it = its_service_it->second.find(its_instance);
-                if (its_instance_it != its_service_it->second.end()) {
-                    if (its_instance_it->second == _info) {
-                        its_service_it->second.erase(its_instance_it);
+    auto remove_from_container = [service, instance, major, &stop_offer_required, &_info](auto& container) {
+        if (auto service_it = container.find(service); service_it != container.end()) {
+            if (auto instance_it = service_it->second.find(instance); instance_it != service_it->second.end()) {
+                if (auto major_it = instance_it->second.find(major); major_it != instance_it->second.end()) {
+                    if (major_it->second == _info) {
                         stop_offer_required = true;
-                        if (!collected_offers_[its_service].size()) {
-                            collected_offers_.erase(its_service_it);
+                        instance_it->second.erase(major_it);
+                        if (instance_it->second.empty()) {
+                            service_it->second.erase(instance_it);
+                            if (service_it->second.empty()) {
+                                container.erase(service_it);
+                            }
                         }
                     }
                 }
             }
         }
+    };
+    // Delete from initial phase offers
+    {
+        std::scoped_lock collected_offers_lock(collected_offers_mutex_);
+        remove_from_container(collected_offers_);
     }
 
     // Delete from repetition phase offers
     {
-        std::scoped_lock its_lock_inner(repetition_phase_timers_mutex_);
+        std::scoped_lock repetition_phase_lock(repetition_phase_timers_mutex_);
         for (auto rpt = repetition_phase_timers_.begin(); rpt != repetition_phase_timers_.end();) {
-            auto its_service_it = rpt->second.find(its_service);
-            if (its_service_it != rpt->second.end()) {
-                auto its_instance_it = its_service_it->second.find(its_instance);
-                if (its_instance_it != its_service_it->second.end()) {
-                    if (its_instance_it->second == _info) {
-                        its_service_it->second.erase(its_instance_it);
-                        stop_offer_required = true;
-                        if (!rpt->second[its_service].size()) {
-                            rpt->second.erase(its_service);
-                        }
-                    }
-                }
-            }
+            remove_from_container(rpt->second);
             if (!rpt->second.size()) {
                 rpt = repetition_phase_timers_.erase(rpt);
             } else {
@@ -2751,7 +2792,7 @@ void service_discovery_impl::stop_offer_service(const std::shared_ptr<serviceinf
     }
 
     // sent out NACKs for all pending subscriptions
-    // TODO: remote_subscription_not_acknowledge_all(its_service, its_instance);
+    // TODO: remote_subscription_not_acknowledge_all(service, instance);
 }
 
 bool service_discovery_impl::send_stop_offer(const std::shared_ptr<serviceinfo>& _info) {
@@ -2810,7 +2851,38 @@ void service_discovery_impl::on_main_phase_timer_expired(const boost::system::er
     if (_error) {
         return;
     }
-    send(true);
+
+    // send offers
+    {
+        std::scoped_lock its_lock(offer_mutex_);
+        std::vector<std::shared_ptr<message_impl>> its_messages = {std::make_shared<message_impl>()};
+        versioned_services_t its_offers = host_->get_offered_services();
+        insert_offer_entries(its_messages, its_offers, false);
+        send(its_messages);
+    }
+
+    // sanity multicast check
+    // if we've been many, many, many SD cycles without "hearing from anyone", something might be up
+    auto now = std::chrono::steady_clock::now();
+    auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_multicast_processed_);
+    if (diff > cyclic_offer_delay_ * 10) {
+        VSOMEIP_ERROR << "Didn't receive a multicast SD message for " << diff.count() << "ms.";
+
+        // because we can, log sessions; it is a good summary of the known state of the network
+        for (auto [sender, state] : sessions_received_) {
+            VSOMEIP_INFO << "Sessions of " << sender.to_string() << ": 0x" << hex4(std::get<0>(state)) << " (multicast), 0x"
+                         << hex4(std::get<1>(state)) << " (unicast)";
+        }
+
+        // rejoin multicast group
+        if (endpoint_ && !reliable_) {
+            if (auto its_server_endpoint = std::dynamic_pointer_cast<udp_server_endpoint_impl>(endpoint_); its_server_endpoint) {
+                its_server_endpoint->leave(sd_multicast_);
+                its_server_endpoint->join(sd_multicast_);
+            }
+        }
+    }
+
     start_main_phase_timer();
 }
 
@@ -2855,35 +2927,16 @@ bool service_discovery_impl::check_source_address(const boost::asio::ip::address
 
 void service_discovery_impl::update_remote_subscription(const std::shared_ptr<remote_subscription>& _subscription) {
 
+    std::scoped_lock its_lock(subscribed_mutex_);
+
     // check if parent subscription exists, if so use it to check for pending clients, otherwise use the subscription itself to check
     // for pending clients
     auto subscription_ = _subscription->get_parent_or_self();
     if (!subscription_->is_pending() || 0 == subscription_->get_answers()) {
-        std::shared_ptr<remote_subscription_ack> its_ack;
-        {
-            std::scoped_lock its_lock(pending_remote_subscriptions_mutex_);
-            auto found_ack = pending_remote_subscriptions_.find(_subscription);
-            if (found_ack != pending_remote_subscriptions_.end()) {
-                its_ack = found_ack->second;
-            }
-        }
-        if (its_ack) {
-            std::scoped_lock its_lock(its_ack->get_mutex());
-            update_acknowledgement(its_ack);
-        }
-    }
-}
-
-void service_discovery_impl::update_acknowledgement(const std::shared_ptr<remote_subscription_ack>& _acknowledgement) {
-
-    if (_acknowledgement->is_complete() && !_acknowledgement->is_pending() && !_acknowledgement->is_done()) {
-
-        send_subscription_ack(_acknowledgement);
-
-        const auto its_subscriptions = _acknowledgement->get_subscriptions();
-        std::scoped_lock its_lock(pending_remote_subscriptions_mutex_);
-        for (const auto& its_subscription : its_subscriptions) {
-            pending_remote_subscriptions_.erase(its_subscription);
+        auto found_ack = pending_remote_subscriptions_.find(_subscription);
+        if (found_ack != pending_remote_subscriptions_.end()) {
+            std::shared_ptr<remote_subscription_ack> its_ack = found_ack->second;
+            send_subscription_ack(its_ack); // might invalidate `found_ack`
         }
     }
 }
@@ -2952,7 +3005,7 @@ bool service_discovery_impl::is_subscribed(const std::shared_ptr<eventgroupentry
                                            const message_impl::options_t& _options) const {
     const auto its_service = _entry->get_service();
     const auto its_instance = _entry->get_instance();
-    auto its_info = host_->find_eventgroup(its_service, its_instance, _entry->get_eventgroup());
+    auto its_info = host_->find_eventgroup(its_service, its_instance, _entry->get_major_version(), _entry->get_eventgroup());
     if (its_info) {
         std::shared_ptr<endpoint_definition> its_reliable, its_unreliable;
         for (const auto& o : _options) {
@@ -3003,36 +3056,6 @@ configuration::ttl_factor_t service_discovery_impl::get_ttl_factor(service_t _se
     return its_ttl_factor;
 }
 
-void service_discovery_impl::on_last_msg_received_timer_expired(const boost::system::error_code& _error) {
-
-    if (!_error) {
-        // We didn't receive a multicast message within 110% of the cyclic_offer_delay_
-        VSOMEIP_WARNING << "Didn't receive a multicast SD message for " << last_msg_received_timer_timeout_.count() << "ms.";
-
-        // Rejoin multicast group
-        if (endpoint_ && !reliable_) {
-            auto its_server_endpoint = std::dynamic_pointer_cast<udp_server_endpoint_impl>(endpoint_);
-            if (its_server_endpoint) {
-                its_server_endpoint->leave(sd_multicast_);
-                its_server_endpoint->join(sd_multicast_);
-            }
-        }
-        start_last_msg_received_timer();
-    }
-}
-
-void service_discovery_impl::start_last_msg_received_timer() {
-    std::scoped_lock its_lock{last_msg_received_timer_mutex_};
-    last_msg_received_timer_.expires_after(last_msg_received_timer_timeout_);
-    last_msg_received_timer_.async_wait(
-            std::bind(&service_discovery_impl::on_last_msg_received_timer_expired, shared_from_this(), std::placeholders::_1));
-}
-
-void service_discovery_impl::stop_last_msg_received_timer() {
-    std::scoped_lock its_lock{last_msg_received_timer_mutex_};
-    last_msg_received_timer_.cancel();
-}
-
 reliability_type_e service_discovery_impl::get_remote_offer_type(service_t _service, instance_t _instance) const {
     std::scoped_lock its_lock(remote_offer_types_mutex_);
     auto found_si = remote_offer_types_.find(std::make_pair(_service, _instance));
@@ -3042,18 +3065,10 @@ reliability_type_e service_discovery_impl::get_remote_offer_type(service_t _serv
     return reliability_type_e::RT_UNKNOWN;
 }
 
-reliability_type_e service_discovery_impl::get_remote_offer_type(const std::shared_ptr<subscription>& _subscription) const {
-    bool has_reliable = (_subscription->get_endpoint(true) != nullptr);
-    bool has_unreliable = (_subscription->get_endpoint(false) != nullptr);
-
-    return (has_reliable ? (has_unreliable ? reliability_type_e::RT_BOTH : reliability_type_e::RT_RELIABLE)
-                         : (has_unreliable ? reliability_type_e::RT_UNRELIABLE : reliability_type_e::RT_UNKNOWN));
-}
-
 bool service_discovery_impl::update_remote_offer_type(service_t _service, instance_t _instance, reliability_type_e _offer_type,
                                                       const boost::asio::ip::address& _reliable_address, uint16_t _reliable_port,
                                                       const boost::asio::ip::address& _unreliable_address, uint16_t _unreliable_port,
-                                                      bool _received_via_multicast) {
+                                                      bool _received_via_multicast, bool _endpoints_changed) {
     bool ret(false);
     std::scoped_lock its_lock(remote_offer_types_mutex_);
     const remote_offer_info_t its_service_instance(_service, _instance, _received_via_multicast);
@@ -3066,6 +3081,60 @@ bool service_discovery_impl::update_remote_offer_type(service_t _service, instan
     } else {
         remote_offer_types_[its_service_instance.service_info] = _offer_type;
     }
+
+    // If any endpoint changed in the most recent offer,
+    // delete the endpoints which are no longer used
+    if (_endpoints_changed) {
+        ret = true;
+        std::vector<std::pair<boost::asio::ip::address, std::pair<bool, uint16_t>>> its_current_endpoints;
+        switch (_offer_type) {
+        case reliability_type_e::RT_UNRELIABLE:
+            its_current_endpoints.emplace_back(_unreliable_address, std::make_pair(false, _unreliable_port));
+            break;
+        case reliability_type_e::RT_RELIABLE:
+            its_current_endpoints.emplace_back(_reliable_address, std::make_pair(true, _reliable_port));
+            break;
+        case reliability_type_e::RT_BOTH:
+            its_current_endpoints.emplace_back(_unreliable_address, std::make_pair(false, _unreliable_port));
+            its_current_endpoints.emplace_back(_reliable_address, std::make_pair(true, _reliable_port));
+            break;
+        default:
+            break;
+        }
+
+        std::set<boost::asio::ip::address> its_current_addresses;
+        for (const auto& its_endpoint : its_current_endpoints) {
+            its_current_addresses.insert(its_endpoint.first);
+        }
+
+        for (const auto& its_address : its_current_addresses) {
+            const auto found_address = remote_offers_by_ip_.find(its_address);
+            if (found_address == remote_offers_by_ip_.end()) {
+                continue;
+            }
+            for (auto it_port = found_address->second.begin(); it_port != found_address->second.end();) {
+                bool is_current_endpoint(false);
+                for (const auto& its_endpoint : its_current_endpoints) {
+                    if (its_endpoint.first == its_address && its_endpoint.second == it_port->first) {
+                        is_current_endpoint = true;
+                        break;
+                    }
+                }
+                if (!is_current_endpoint) {
+                    it_port->second.erase(its_service_instance);
+                }
+                if (it_port->second.empty()) {
+                    it_port = found_address->second.erase(it_port);
+                } else {
+                    ++it_port;
+                }
+            }
+            if (found_address->second.empty()) {
+                remote_offers_by_ip_.erase(found_address);
+            }
+        }
+    }
+
     switch (_offer_type) {
     case reliability_type_e::RT_UNRELIABLE:
         remote_offers_by_ip_[_unreliable_address][std::make_pair(false, _unreliable_port)].insert(its_service_instance);
@@ -3075,7 +3144,7 @@ bool service_discovery_impl::update_remote_offer_type(service_t _service, instan
         break;
     case reliability_type_e::RT_BOTH:
         remote_offers_by_ip_[_unreliable_address][std::make_pair(false, _unreliable_port)].insert(its_service_instance);
-        remote_offers_by_ip_[_unreliable_address][std::make_pair(true, _reliable_port)].insert(its_service_instance);
+        remote_offers_by_ip_[_reliable_address][std::make_pair(true, _reliable_port)].insert(its_service_instance);
         break;
     case reliability_type_e::RT_UNKNOWN:
     default:
@@ -3117,10 +3186,6 @@ void service_discovery_impl::remove_remote_offer_type(service_t _service, instan
     }
 }
 
-void service_discovery_impl::remove_remote_offer_type_by_ip(const boost::asio::ip::address& _address) {
-    remove_remote_offer_type_by_ip(_address, ANY_PORT, false);
-}
-
 void service_discovery_impl::remove_remote_offer_type_by_ip(const boost::asio::ip::address& _address, uint16_t _port, bool _reliable) {
     std::scoped_lock its_lock(remote_offer_types_mutex_);
     const auto found_address = remote_offers_by_ip_.find(_address);
@@ -3152,7 +3217,7 @@ bool service_discovery_impl::set_offer_multicast_state(service_t _service, insta
                                                        const boost::asio::ip::address& _reliable_address, port_t _reliable_port,
                                                        const boost::asio::ip::address& _unreliable_address, uint16_t _unreliable_port,
                                                        bool _received_via_multicast) {
-
+    std::scoped_lock its_lock(remote_offer_types_mutex_);
     bool was_unicast = false;
 
     auto check_offer_info = [this, &was_unicast, _received_via_multicast](const boost::asio::ip::address& address, bool reliable,
@@ -3196,22 +3261,14 @@ std::shared_ptr<subscription> service_discovery_impl::create_subscription(major_
                                                                           const std::shared_ptr<boardnet_endpoint>& _reliable,
                                                                           const std::shared_ptr<boardnet_endpoint>& _unreliable,
                                                                           const std::shared_ptr<eventgroupinfo>& _info) const {
-    auto its_subscription = std::make_shared<subscription>();
-    its_subscription->set_major(_major);
-    its_subscription->set_ttl(_ttl);
+    auto its_subscription = std::make_shared<subscription>(_major, _info->is_selective(), _ttl, _reliable, _unreliable);
 
     if (_reliable) {
-        its_subscription->set_endpoint(_reliable, true);
         its_subscription->set_tcp_connection_established(_reliable->is_established());
     }
-
     if (_unreliable) {
-        its_subscription->set_endpoint(_unreliable, false);
         its_subscription->set_udp_connection_established(_unreliable->is_established());
     }
-
-    // check whether the eventgroup is selective
-    its_subscription->set_selective(_info->is_selective());
 
     its_subscription->set_eventgroupinfo(_info);
 
@@ -3219,8 +3276,9 @@ std::shared_ptr<subscription> service_discovery_impl::create_subscription(major_
 }
 
 void service_discovery_impl::send_subscription_ack(const std::shared_ptr<remote_subscription_ack>& _acknowledgement) {
+    // caller must be holding `subscribed_mutex_`
 
-    if (_acknowledgement->is_done()) {
+    if (_acknowledgement->is_pending() || _acknowledgement->is_done()) {
         return;
     }
 
@@ -3228,51 +3286,16 @@ void service_discovery_impl::send_subscription_ack(const std::shared_ptr<remote_
 
     uint32_t its_max_answers(1); // Must be 1 as "_acknowledgement" not
                                  // necessarily contains subscriptions
-    bool do_not_answer(false);
-    std::shared_ptr<remote_subscription> its_parent;
 
+    auto its_subscriptions = _acknowledgement->get_subscriptions();
     // Find highest number of necessary answers
-    for (const auto& its_subscription : _acknowledgement->get_subscriptions()) {
-        auto its_answers = its_subscription->get_answers();
-        if (its_answers > its_max_answers) {
-            its_max_answers = its_answers;
-        } else if (its_answers == 0) {
-            do_not_answer = true;
-            its_parent = its_subscription->get_parent();
-        }
-    }
-
-    if (do_not_answer) {
-        if (its_parent) {
-            // Snapshot the parent ack under pending_remote_subscriptions_mutex_, then
-            // release that lock before calling get_subscriptions() on it.
-            // Holding pending_remote_subscriptions_mutex_ while acquiring another
-            // ack's mutex_ (inside get_subscriptions) would invert the lock order
-            // relative to update_acknowledgement, which holds ack->mutex_ first and
-            // then acquires pending_remote_subscriptions_mutex_.
-            std::shared_ptr<remote_subscription_ack> its_parent_ack;
-            {
-                std::scoped_lock its_lock(pending_remote_subscriptions_mutex_);
-                auto it = pending_remote_subscriptions_.find(its_parent);
-                if (it != pending_remote_subscriptions_.end()) {
-                    its_parent_ack = it->second;
-                }
-            }
-            if (its_parent_ack) {
-                std::scoped_lock its_parent_lock(its_parent_ack->get_mutex());
-                for (const auto& its_subscription : its_parent_ack->get_subscriptions()) {
-                    if (its_subscription != its_parent) {
-                        its_subscription->set_answers(its_subscription->get_answers() + 1);
-                    }
-                }
-            }
-        }
-        return;
+    for (const auto& its_subscription : its_subscriptions) {
+        its_max_answers = std::max(its_max_answers, its_subscription->get_answers());
     }
 
     // send messages
     for (uint32_t i = 0; i < its_max_answers; i++) {
-        for (const auto& its_subscription : _acknowledgement->get_subscriptions()) {
+        for (const auto& its_subscription : its_subscriptions) {
             if (i < its_subscription->get_answers()) {
                 if (its_subscription->get_ttl() > 0) {
                     auto its_info = its_subscription->get_eventgroupinfo();
@@ -3291,12 +3314,12 @@ void service_discovery_impl::send_subscription_ack(const std::shared_ptr<remote_
                         }
 
                         if (0 < its_acked.size()) {
-                            insert_subscription_ack_unlocked(_acknowledgement, its_info, its_subscription->get_ttl(),
-                                                             its_subscription->get_subscriber(), its_acked);
+                            insert_subscription_ack(_acknowledgement, its_info, its_subscription->get_ttl(),
+                                                    its_subscription->get_subscriber(), its_acked);
                         }
 
                         if (0 < its_nacked.size()) {
-                            insert_subscription_ack_unlocked(_acknowledgement, its_info, 0, its_subscription->get_subscriber(), its_nacked);
+                            insert_subscription_ack(_acknowledgement, its_info, 0, its_subscription->get_subscriber(), its_nacked);
                         }
                     }
                 }
@@ -3308,8 +3331,9 @@ void service_discovery_impl::send_subscription_ack(const std::shared_ptr<remote_
         update_subscription_expiration_timer(its_messages);
     }
 
-    // We might need to send initial events
-    for (const auto& its_subscription : _acknowledgement->get_subscriptions()) {
+    for (const auto& its_subscription : its_subscriptions) {
+        // initial events
+
         // Assumption: We do _NOT_ need to check whether this is a child
         // subscription, as this only applies to selective events, which
         // are owned by exclusive event groups.
@@ -3320,6 +3344,9 @@ void service_discovery_impl::send_subscription_ack(const std::shared_ptr<remote_
                 its_info->send_initial_events(its_subscription->get_reliable(), its_subscription->get_unreliable());
             }
         }
+
+        // and cleanup pending remote subscriptions
+        pending_remote_subscriptions_.erase(its_subscription);
     }
 }
 
@@ -3344,10 +3371,12 @@ void service_discovery_impl::add_entry_data_to_remote_subscription_ack_msg(const
 }
 
 void service_discovery_impl::register_sd_acceptance_handler(const sd_acceptance_handler_t& _handler) {
+    std::scoped_lock its_lock(handlers_mutex_);
     sd_acceptance_handler_ = _handler;
 }
 
 void service_discovery_impl::register_reboot_notification_handler(const reboot_notification_handler_t& _handler) {
+    std::scoped_lock its_lock(handlers_mutex_);
     reboot_notification_handler_ = _handler;
 }
 
@@ -3368,7 +3397,7 @@ reliability_type_e service_discovery_impl::get_eventgroup_reliability(service_t 
     } else {
         VSOMEIP_WARNING_P << "Couldn't lock eventgroupinfo [" << hex4(_service) << "." << hex4(_instance) << "." << hex4(_eventgroup)
                           << "]";
-        auto its_eg_info = host_->find_eventgroup(_service, _instance, _eventgroup);
+        auto its_eg_info = host_->find_eventgroup(_service, _instance, _subscription->get_major(), _eventgroup);
         if (its_eg_info) {
             _subscription->set_eventgroupinfo(its_eg_info);
             its_reliability = its_eg_info->get_reliability();
@@ -3385,7 +3414,7 @@ reliability_type_e service_discovery_impl::get_eventgroup_reliability(service_t 
 void service_discovery_impl::deserialize_data(const byte_t* _data, const length_t& _size, std::shared_ptr<message_impl>& _message) {
     std::scoped_lock its_lock(deserialize_mutex_);
     deserializer_->set_data(_data, _size);
-    _message = std::shared_ptr<message_impl>(deserializer_->deserialize_sd_message());
+    _message = deserializer_->deserialize_sd_message();
     deserializer_->reset();
 }
 
@@ -3404,38 +3433,40 @@ void service_discovery_impl::check_stopped_services_on_suspend(const boost::syst
 }
 
 void service_discovery_impl::check_offer_services(const boost::system::error_code& error, uint32_t _faulty_value) {
+    std::scoped_lock its_lock(subscribed_mutex_);
     if (error && error.value() != boost::asio::error::operation_aborted) {
         VSOMEIP_ERROR_P << "Suspend offer watchdog error " << error.message();
     } else if (!error) { // and there are offers being made
         if (_faulty_value == offers_received_) {
+            log_offer_watchdog_state();
             VSOMEIP_TERMINATE("No offer was received after resume");
         }
     }
 }
 
-void service_discovery_impl::observed_host(const boost::asio::ip::address& _host, const bool _multicast) {
-    // Add en entry if it doesn't already exist.
-    if (observed_hosts.count(_host) == 0) {
-        observed_hosts[_host] = std::make_tuple(false, false);
+void service_discovery_impl::log_offer_watchdog_state() const {
+    bool its_joined{false};
+    uint64_t its_own_multicast{0};
+    const auto its_endpoint = std::dynamic_pointer_cast<udp_server_endpoint_impl>(endpoint_);
+    if (its_endpoint) {
+        its_joined = its_endpoint->is_joined(sd_multicast_);
+        its_own_multicast = its_endpoint->get_own_multicast_received();
     }
 
-    // Update the entry and log the KPI if necessary.
-    auto& [unicast_seen, multicast_seen] = observed_hosts.at(_host);
-    if (_multicast) {
-        if (!multicast_seen) {
-            VSOMEIP_INFO << "KPI NET4 First SD multicast message from " << _host;
-            multicast_seen = true;
-        }
-    } else {
-        if (!unicast_seen) {
-            VSOMEIP_INFO << "KPI NET4 First SD unicast message from " << _host;
-            unicast_seen = true;
-        }
-    }
-}
+    std::string its_age = std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()
+                                                                                               - last_multicast_processed_)
+                                                 .count())
+            + "ms ago";
 
-void service_discovery_impl::clear_observed_host() {
-    observed_hosts.clear();
+    VSOMEIP_ERROR_P << "Offer watchdog expired after " << offers_watchdog_time_.count() << "ms: offers_received=" << offers_received_.load()
+                    << " (" << offers_received_after_last_resume_.load()
+                    << " when armed), offer entries sent=" << offer_entries_sent_.load() << " ("
+                    << offer_entries_sent_after_last_resume_.load() << " when armed), own multicast received=" << its_own_multicast
+                    << ", joined " << sd_multicast_ << "=" << std::boolalpha << its_joined << ", last multicast processed " << its_age;
+
+    if (its_endpoint) {
+        its_endpoint->log_multicast_backlog();
+    }
 }
 
 } // namespace sd

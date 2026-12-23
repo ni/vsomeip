@@ -3,15 +3,19 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+#include <utility>
+
 #include "../include/configuration_plugin_impl.hpp"
 #include "../include/configuration_impl.hpp"
 
-VSOMEIP_PLUGIN(vsomeip_v3::configuration_plugin_impl)
-
 namespace vsomeip_v3 {
 
-configuration_plugin_impl::configuration_plugin_impl() :
-    plugin_impl("vsomeip-configuration-plugin", VSOMEIP_CONFIG_PLUGIN_VERSION, plugin_type_e::CONFIGURATION_PLUGIN) { }
+configuration_plugin_impl& configuration_plugin_impl::get() {
+    static auto* const the_configuration_plugin = new configuration_plugin_impl(); // NOSONAR
+    return *the_configuration_plugin;
+}
+
+configuration_plugin_impl::configuration_plugin_impl() { }
 
 configuration_plugin_impl::~configuration_plugin_impl() { }
 
@@ -48,6 +52,8 @@ std::shared_ptr<configuration> configuration_plugin_impl::get_configuration(cons
     its_configuration->load(_name);
     configurations_[its_key] = its_configuration;
 
+    VSOMEIP_INFO << "Loaded configuration for application '" << _name << "'" << (its_key.empty() ? "" : " from '" + its_key + "'");
+
     return its_configuration;
 }
 
@@ -76,8 +82,28 @@ std::shared_ptr<cfg::configuration_impl> configuration_plugin_impl::make_configu
 }
 
 void configuration_plugin_impl::clear_configurations() {
-    std::scoped_lock its_lock(mutex_);
-    configurations_.clear();
+    {
+        std::scoped_lock its_lock(mutex_);
+        configurations_.clear();
+    }
+    std::scoped_lock its_lock(bootstrap_documents_mutex_);
+    bootstrap_documents_.reset();
+}
+
+void configuration_plugin_impl::store_bootstrap_documents(bootstrap_documents&& _documents) {
+    std::scoped_lock its_lock(bootstrap_documents_mutex_);
+    bootstrap_documents_ = std::move(_documents);
+}
+
+std::optional<configuration_plugin_impl::bootstrap_documents>
+configuration_plugin_impl::take_bootstrap_documents(const std::set<std::string, std::less<>>& _input) {
+    std::scoped_lock its_lock(bootstrap_documents_mutex_);
+    if (!bootstrap_documents_ || bootstrap_documents_->input_ != _input) {
+        return std::nullopt;
+    }
+    auto its_documents = std::move(*bootstrap_documents_);
+    bootstrap_documents_.reset();
+    return its_documents;
 }
 
 } // namespace vsomeip_v3
