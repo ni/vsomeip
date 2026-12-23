@@ -110,13 +110,6 @@ public:
     void offer_field(service_instance _si, event_spec const& _ei);
 
     /**
-     * Forwards the request to the vsomeip::application::offer() with ET_SELECTIVE_EVENT, i.e. the
-     * event is notified per subscriber with vsomeip::application::notify_one (@see send_event_one).
-     * An eventgroup only counts as selective while it holds exactly one event.
-     */
-    void offer_selective(service_instance _si, event_spec const& _ei);
-
-    /**
      * Forwards the request to the vsomeip::application::stop_offer_service()
      */
     void stop_offer(service_instance const& _si);
@@ -163,20 +156,6 @@ public:
      * Lets a test drive request_event() and request_service() in either order.
      */
     void request_event(event_ids const& _ei, vsomeip::event_type_e _et = vsomeip::event_type_e::ET_EVENT);
-
-    /**
-     * Grants uid/gid permission to offer _si: routing_manager_stub::get_requester_policies() will
-     * then match it against any uid/gid already allowed to request _si (@see allow_requesting) and
-     * cache the result, to be handed to uid/gid the next time it registers
-     * (routing_manager_stub::on_register_application -> bundled into the ASSIGN_CLIENT_ACK).
-     */
-    void allow_offering(uid_t _uid, gid_t _gid, service_instance const& _si);
-
-    /**
-     * Grants uid/gid permission to request _si. Must be configured before the matching
-     * @see allow_offering call for the requester policy to be computed.
-     */
-    void allow_requesting(uid_t _uid, gid_t _gid, service_instance const& _si);
 
     /**
      * 1. registers a subscription handler to record subscription events with @see
@@ -283,11 +262,6 @@ public:
      * 3. dispatch the response with vsomeip::application::send()
      */
     void answer_request(request const& _r, std::function<std::vector<unsigned char>()> _payload_creator);
-
-    /**
-     * Same as @see answer_request, but the response carries the payload of the received request.
-     */
-    void echo_requests(request const& _r);
 
     /**
      * Forwards the event payload to the vsomeip::application::notify()

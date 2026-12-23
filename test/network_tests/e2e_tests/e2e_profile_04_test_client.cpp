@@ -81,7 +81,10 @@ void e2e_profile_04_test_client::on_availability(vsomeip::service_t _service, vs
             is_available_ = false;
         } else if (_is_available && !is_available_) {
             is_available_ = true;
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
             app_->subscribe(PROFILE_04_SERVICE, PROFILE_04_INSTANCE, PROFILE_04_EVENTGROUP, PROFILE_04_MAJOR);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
             condition_.notify_one();
         }
     }
@@ -122,6 +125,16 @@ void e2e_profile_04_test_client::on_message(const std::shared_ptr<vsomeip::messa
         // check if payload is as expected as well (including CRC / counter / data ID nibble)
         std::shared_ptr<vsomeip::payload> its_payload = _message->get_payload();
         const auto its_data = its_payload->get_data();
+
+        // TODO: Remove workaround for NTWALL-1293 once the task is resolved.
+        // The workaround is to ignore duplicate event payloads that can occur when the consumer resubscribes (StopSub/Sub) because the
+        // field's initial notification has not arrived yet. The provider re-sends the field value, so the same event payload can be
+        // delivered twice. This workaround ensures that the strict counter-based comparison below is not thrown off by duplicates.
+        std::vector<vsomeip::byte_t> its_bytes(its_data, its_data + its_payload->get_length());
+        if (its_bytes == last_event_payload_) {
+            return;
+        }
+        last_event_payload_ = std::move(its_bytes);
 
         for (size_t i = 0; i < its_payload->get_length(); i++) {
             EXPECT_EQ(its_data[i], events_[counters_[PROFILE_04_EVENT] % PROFILE_O4_NUM_MESSAGES][i]);

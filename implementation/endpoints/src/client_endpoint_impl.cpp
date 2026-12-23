@@ -105,13 +105,13 @@ void client_endpoint_impl<Protocol>::set_established(bool _established) {
 }
 
 template<typename Protocol>
-void client_endpoint_impl<Protocol>::notify_disconnect(disconnect_reason_e _reason) {
+void client_endpoint_impl<Protocol>::notify_disconnect() {
     // Mark the endpoint as no longer established before notifying the host to prevent that a concurrent
     // routing_manager_impl::add_routing_info() observe a stale is_established()==true
     // and re-offer a service that on_disconnect is about to report as gone.
     set_established(false);
     if (std::shared_ptr<boardnet_endpoint_host> its_host = this->endpoint_host_.lock(); its_host) {
-        its_host->on_disconnect(this->shared_from_this(), _reason);
+        its_host->on_disconnect(this->shared_from_this());
     }
 }
 
@@ -425,7 +425,7 @@ void client_endpoint_impl<Protocol>::connect_cbk(boost::system::error_code const
 
             close_socket(true, true);
 
-            notify_disconnect(disconnect_reason_e::CONNECT_FAILED);
+            notify_disconnect();
 
             if (get_max_allowed_reconnects() >= ++reconnect_counter_ || get_max_allowed_reconnects() == MAX_RECONNECTS_UNLIMITED) {
                 VSOMEIP_INFO_P << "Reconnect attempt: " << reconnect_counter_.load();
@@ -787,9 +787,7 @@ typename endpoint_impl<Protocol>::cms_ret_e client_endpoint_impl<Protocol>::segm
     if (endpoint_impl<Protocol>::is_supporting_someip_tp_ && _data != nullptr) {
         const service_t its_service = bithelper::read_uint16_be(&_data[VSOMEIP_SERVICE_POS_MIN]);
         const method_t its_method = bithelper::read_uint16_be(&_data[VSOMEIP_METHOD_POS_MIN]);
-        assert(VSOMEIP_INTERFACE_VERSION_POS < _size);
-        const major_version_t its_major = _data[VSOMEIP_INTERFACE_VERSION_POS];
-        instance_t its_instance = this->get_instance(its_service, its_major);
+        instance_t its_instance = this->get_instance(its_service);
 
         if (its_instance != ANY_INSTANCE) {
             if (tp_segmentation_enabled({its_service, its_instance}, its_method)) {

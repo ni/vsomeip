@@ -57,20 +57,14 @@ set (TEST_SUITES
     test_event_subscription_callback
     test_framework
     test_hybrid_mode
-    test_infrastructure
     test_queue_limit
     test_interface_manipulation_recreate
     test_multiversion_support
-    test_multiversion_aggregate_offering_events
-    test_multicast_eventgroup
     test_send_offer_check
     test_protocol_messages
     test_registration_ordering
-    test_remote_host_restart
     test_remote_offer_endpoint_change
     test_sd_protocol
-    test_sd_acceptance
-    test_someip_protocol
     test_someip_tp
     test_uds_communication
     test_security_policy_distribution
@@ -78,8 +72,6 @@ set (TEST_SUITES
     test_api
     test_api_footguns
     test_api_routing_manager
-    test_api_availability_callbacks
-    test_router_lifecycle
 )
 
 foreach(TEST_SUITE ${TEST_SUITES})

@@ -5,7 +5,6 @@
 
 #pragma once
 
-#include <optional>
 #include <unordered_map>
 
 #include "../include/boardnet_endpoint_host.hpp"
@@ -14,9 +13,7 @@
 #include "../include/local_endpoint.hpp"
 #include "../include/endpoint_definition.hpp"
 #include "../../utility/include/service_instance_map.hpp"
-#include "../../utility/include/async.hpp"
 #include "../../protocol/include/command_types.hpp"
-#include "vsomeip/primitive_types.hpp"
 
 namespace vsomeip_v3 {
 
@@ -62,23 +59,13 @@ public:
     std::shared_ptr<boardnet_endpoint> find_server_endpoint(uint16_t _port, bool _reliable) const;
 
     std::shared_ptr<boardnet_endpoint> find_or_create_server_endpoint(uint16_t _port, bool _reliable, bool _start, service_t _service,
-                                                                      instance_t _instance, major_version_t _major,
-                                                                      bool _is_multicast = false);
+                                                                      instance_t _instance, bool& _is_found, bool _is_multicast = false);
     bool remove_server_endpoint(uint16_t _port, bool _reliable);
 
-    /**
-     * @brief Stop and drop the client endpoints of a remote service that no other service still uses.
-     *
-     * @param _disconnect the endpoint disconnect that triggered the removal, if any. A lost connection stops the
-     *        endpoint as erroneous; a plain removal (stop offer, TTL expiry, suspend) stops it gracefully.
-     */
-    void clear_client_endpoints(service_t _service, instance_t _instance, major_version_t _major, bool _reliable,
-                                std::optional<disconnect_reason_e> _disconnect);
-    void find_or_create_multicast_endpoint(service_t _service, instance_t _instance, major_version_t _major,
-                                           const boost::asio::ip::address& _sender, const boost::asio::ip::address& _address,
-                                           uint16_t _port);
-
-    void clear_multicast_endpoints(service_t _service, instance_t _instance, major_version_t _major);
+    void clear_client_endpoints(service_t _service, instance_t _instance, major_version_t _major, bool _reliable);
+    void find_or_create_multicast_endpoint(service_t _service, instance_t _instance, const boost::asio::ip::address& _sender,
+                                           const boost::asio::ip::address& _address, uint16_t _port);
+    void clear_multicast_endpoints(service_t _service, instance_t _instance);
 
     bool supports_selective(service_t _service, instance_t _instance) const;
 
@@ -87,15 +74,15 @@ public:
     bool create_routing_root(std::shared_ptr<local_server>& _root, const transport_protocol_e& _type, bool& _is_socket_activated,
                              const std::shared_ptr<routing_host>& _host, const std::string& _env);
 
-    [[nodiscard]] bool is_service_known(service_t _service) const;
-    instance_t find_instance(service_t _service, major_version_t _major, boardnet_endpoint* const _endpoint) const;
+    instance_t find_instance(service_t _service, boardnet_endpoint* const _endpoint) const;
     instance_t find_instance_multicast(service_t _service, const boost::asio::ip::address& _sender) const;
 
-    bool remove_instance(service_t _service, major_version_t _major, boardnet_endpoint* const _endpoint);
+    bool remove_instance(service_t _service, boardnet_endpoint* const _endpoint);
+    bool remove_instance_multicast(service_t _service, instance_t _instance);
 
     // boardnet_endpoint_host interface
     void on_connect(std::shared_ptr<boardnet_endpoint> _endpoint);
-    void on_disconnect(std::shared_ptr<boardnet_endpoint> _endpoint, disconnect_reason_e _reason);
+    void on_disconnect(std::shared_ptr<boardnet_endpoint> _endpoint);
     bool on_bind_error(std::shared_ptr<boardnet_endpoint> _endpoint, const boost::asio::ip::address& _remote_address, uint16_t _remote_port,
                        uint16_t& _local_port);
 
@@ -112,14 +99,11 @@ public:
     void suspend();
     void resume();
     void start();
-    /// The routing endpoints are torn down through their own cleanup handlers, so the teardown is
-    /// not done when this returns: the returned hook completes once it is.
-    /// Flushes every routing endpoint and completes once no routing endpoint remains.
-    /// A flush that overruns is escalated to a cleanup request.
-    async::hook stop();
+    void stop();
 
     std::shared_ptr<local_endpoint> find_routing_endpoint(client_t _client) const;
     void remove_routing_endpoint(client_t _client);
+    void clear_routing_endpoints();
 
     /**
      * drops all routing_endpoints having a peer address equal to @param _address
@@ -131,11 +115,6 @@ public:
     void add_local_routing_endpoint(std::shared_ptr<local_endpoint> _ep);
 
 private:
-    /// Arms on_routing_endpoints_cleaned_ and drops the pending connections
-    async::hook flush_routing_endpoints();
-    /// Continuation of stop(), once every routing endpoint has been torn down.
-    void finish_stop();
-
     std::shared_ptr<boardnet_endpoint> find_remote_client(service_t _service, instance_t _instance, major_version_t _major, bool _reliable);
     std::shared_ptr<boardnet_endpoint> create_remote_client(service_t _service, instance_t _instance, major_version_t _major,
                                                             bool _reliable);
@@ -178,7 +157,7 @@ private:
                                         std::map<uint16_t, std::map<bool, std::map<partition_id_t, std::shared_ptr<boardnet_endpoint>>>>>;
     client_endpoints_t client_endpoints_;
 
-    std::map<service_t, std::map<major_version_t, std::map<boardnet_endpoint*, instance_t>>> service_instances_;
+    std::map<service_t, std::map<boardnet_endpoint*, instance_t>> service_instances_;
     std::map<service_t, std::map<boost::asio::ip::address, instance_t>> service_instances_multicast_;
 
     std::map<boost::asio::ip::address, std::map<port_t, std::map<bool, std::set<port_t>>>> used_client_ports_;
@@ -187,20 +166,13 @@ private:
     using server_endpoints_t = std::map<uint16_t, std::map<bool, std::shared_ptr<boardnet_endpoint>>>;
     server_endpoints_t server_endpoints_;
 
-    // Multicast endpoint info (notifications), one per subscribed major
-    struct multicast_info_t {
-        std::shared_ptr<endpoint_definition> definition_;
-        boost::asio::ip::address sender_;
-    };
-    versioned_service_instance_map<multicast_info_t> multicast_info_;
+    // Multicast endpoint info (notifications)
+    service_instance_map<std::shared_ptr<endpoint_definition>> multicast_info_;
     auxiliary_context auxiliary_context_;
 
     mutable std::mutex routing_endpoint_mtx_;
     std::unordered_map<client_t, std::shared_ptr<local_endpoint>> routing_endpoints_;
     std::unordered_map<client_t, std::shared_ptr<local_endpoint>> pending_routing_endpoints_;
-    // armed by flush_routing_endpoints(), fired by remove_routing_endpoint() once the last routing
-    // endpoint is gone
-    async::trigger on_routing_endpoints_cleaned_;
 };
 
 } // namespace vsomeip_v3

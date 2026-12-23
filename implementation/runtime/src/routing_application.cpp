@@ -54,8 +54,8 @@ void routing_application::start() const {
     routing_->start();
 }
 
-async::hook routing_application::stop() const {
-    return routing_->stop();
+void routing_application::stop() const {
+    routing_->stop();
 }
 
 void routing_application::set_routing_state(routing_state_internal_e _routing_state) const {
@@ -225,24 +225,22 @@ session_t routing_application::get_session([[maybe_unused]] bool _is_request) {
     }
 
     std::scoped_lock its_lock{mtx_};
-    auto const its_session = session_++;
-    if (0 == session_) {
+    if (0 == ++session_) {
         // Smallest allowed session identifier
         session_ = 1;
     }
 
-    return its_session;
-}
-
-void routing_application::set_session(session_t _session) {
-    std::scoped_lock its_lock{mtx_};
-    // Session id 0 is not allowed.
-    session_ = (_session == 0) ? 1 : _session;
+    return session_;
 }
 
 void routing_application::on_availability(service_t _service, instance_t _instance, [[maybe_unused]] availability_state_e _state,
                                           [[maybe_unused]] major_version_t _major, [[maybe_unused]] minor_version_t _minor) {
     VSOMEIP_ERROR_P << "Not supposed to be called: " << hex4(_service) << "." << hex4(_instance);
+}
+
+void routing_application::reset_availability_state([[maybe_unused]] service_t _service, [[maybe_unused]] instance_t _instance,
+                                                   [[maybe_unused]] major_version_t _major, [[maybe_unused]] minor_version_t _minor) {
+    // Routing application has no user-facing availability handlers to reset
 }
 
 void routing_application::on_state([[maybe_unused]] state_type_e _state) {

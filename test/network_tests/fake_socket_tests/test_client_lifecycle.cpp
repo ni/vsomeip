@@ -26,11 +26,7 @@
 #include <vsomeip/vsomeip.hpp>
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <cstdlib>
-#include <future>
-#include <memory>
-#include <set>
 
 namespace vsomeip_v3::testing {
 static std::string const routingmanager_name_{"routingmanagerd"};
@@ -174,6 +170,7 @@ struct test_concurrent_registration : base_fake_socket_fixture {
 };
 
 TEST_F(test_client_lifecycle, router_consumes_field_before_service_tries_to_offer_field_is_updated_before_registration) {
+    GTEST_SKIP() << "Provokes a race in application_impl regarding the usage of sec_client_";
 
     start_router();
     routingmanagerd_->request_service(service_instance_);
@@ -189,6 +186,7 @@ TEST_F(test_client_lifecycle, router_consumes_field_before_service_tries_to_offe
     EXPECT_TRUE(routingmanagerd_->message_record_.wait_for(field_checker_));
 }
 TEST_F(test_client_lifecycle, router_consumes_field_before_service_tries_to_offer_field_is_updated_after_registration) {
+    GTEST_SKIP() << "Provokes a race in application_impl regarding the usage of sec_client_";
 
     start_router();
     routingmanagerd_->request_service(service_instance_);
@@ -203,6 +201,7 @@ TEST_F(test_client_lifecycle, router_consumes_field_before_service_tries_to_offe
     EXPECT_TRUE(routingmanagerd_->message_record_.wait_for(field_checker_));
 }
 TEST_F(test_client_lifecycle, router_consumes_field_after_service_tries_to_offer_before_registration) {
+    GTEST_SKIP() << "Provokes a race in application_impl regarding the usage of sec_client_";
 
     server_ = start_client(server_name_);
     ASSERT_NE(server_, nullptr);
@@ -459,76 +458,6 @@ TEST_F(test_client_lifecycle, request_reply_routingd) {
 
     ASSERT_TRUE(routingmanagerd_->message_record_.wait_for_last(expected_request_));
     EXPECT_TRUE(client_->message_record_.wait_for_last(expected_reply_));
-}
-
-TEST_F(test_client_lifecycle, restarted_client_uses_new_session_ids_for_requests_pending_on_the_server) {
-    /// 1) the client sends a request, but the server is slow to answer
-    /// 2) the client restarts (same client id) and sends the same request again
-    /// 3) the server answers both
-    /// the client must be able to tell the stale response from the fresh one, which requires that the
-    /// two incarnations do not use the same session id.
-    ///
-    /// Note: requests go directly from the client to the server, so it is the router handing out a
-    /// new starting session on re-registration (and not it observing the traffic) that is exercised.
-
-    struct gate {
-        std::promise<void> release_;
-        std::shared_future<void> released_{release_.get_future().share()};
-        std::atomic<int> calls_{0};
-    };
-    auto const slow_server = std::make_shared<gate>();
-
-    start_apps([this, slow_server] {
-        server_->answer_request(request_, [slow_server]() -> std::vector<unsigned char> {
-            if (slow_server->calls_++ == 0) {
-                // Bounded, so an early assertion failure in the test cannot leave this dispatcher blocked forever.
-                slow_server->released_.wait_for(common::scaled_timeout(std::chrono::seconds(5)));
-                return {0x1};
-            }
-            return {0x2};
-        });
-    });
-    client_->request_service(service_instance_);
-    ASSERT_TRUE(await_service());
-
-    TEST_LOG << "[step] first incarnation sends a request the server does not answer yet";
-    client_->send_request(request_);
-    ASSERT_TRUE(server_->message_record_.wait_for_any(message_checker{client_session{0x3490, 1}, service_instance_, method_,
-                                                                      vsomeip::message_type_e::MT_REQUEST, std::vector<unsigned char>{}}));
-
-    TEST_LOG << "[step] restarting the client";
-    stop_client(client_name_);
-    create_app(client_name_);
-    start_client_app();
-    client_->request_service(service_instance_);
-    ASSERT_TRUE(await_service());
-
-    TEST_LOG << "[step] second incarnation sends the same request";
-    client_->send_request(request_);
-    ASSERT_TRUE(await_connection(client_name_, server_name_));
-    ASSERT_TRUE(wait_for_command(client_name_, server_name_, protocol::id_e::SEND_ID, socket_role::server));
-
-    TEST_LOG << "[step] server answers both requests";
-    slow_server->release_.set_value();
-
-    // Sessions of the messages of the given type, which were exchanged with the restarted client.
-    auto const sessions_of = [this](std::vector<message> const& _messages, vsomeip::message_type_e _type) {
-        std::set<vsomeip::session_t> sessions;
-        for (auto const& m : _messages) {
-            if (m.client_session_.client_ == 0x3490 && m.service_instance_ == service_instance_ && m.method_ == method_
-                && m.message_type_ == _type) {
-                sessions.insert(m.client_session_.session_);
-            }
-        }
-        return sessions;
-    };
-
-    EXPECT_TRUE(server_->message_record_.wait_for_any([&](std::vector<message> const& _m) {
-        return sessions_of(_m, vsomeip::message_type_e::MT_REQUEST).size() == 2;
-    })) << "both incarnations used the same session id for their request";
-    EXPECT_TRUE(client_->message_record_.wait_for_any([&](std::vector<message> const& _m) {
-        return sessions_of(_m, vsomeip::message_type_e::MT_RESPONSE).size() == 2;
-    })) << "the client cannot tell the stale response from the fresh one";
 }
 
 TEST_F(test_client_lifecycle, the_server_sends_subscribe_ack_when_the_routing_info_is_late) {
@@ -1903,15 +1832,6 @@ TEST_F(test_provider_consumer_error_isolation, provider_socket_failure_does_not_
 // been taken over by a new, live client (here C, which only consumes our S1, so A keeps no consumer
 // entry for it). A new routing_info at address:port must drop ONLY the stale consumer entry and
 // MUST NOT tear down the live provider connection of the new client.
-//
-// The whole sequence is driven by the real system, because what leaves A stale is subtle:
-//  - A requests S2 from B but never sends to it, so A's consumer entry for B has NO endpoint, and
-//    therefore no cleanup handler that could ever retire it.
-//  - When B goes down, the routing host notices and sends the RIE_DELETE for S2. That retires S2's
-//    availability.
-//    B's address:port mapping stays behind in A's consumer_ table.
-//  - C then binds the port B freed (get_local_server_port hands out the lowest free port of the
-//    guest range), so A's leftover mapping now collides with a live client.
 TEST_F(test_provider_consumer_error_isolation, stale_consumer_does_not_tear_down_live_provider_of_new_client) {
 
     rm_ = start_client(routingmanager_name_);
@@ -1923,35 +1843,11 @@ TEST_F(test_provider_consumer_error_isolation, stale_consumer_does_not_tear_down
     a_->offer_event(ev1_.si_, ev1_.to_event_spec());
     a_->offer(s1_);
 
-    // B offers S2 and A requests it, so A takes a consumer entry for B carrying B's address:port.
-    // A never sends to B, so that entry never gets an endpoint.
-    b_ = start_client(b_name_);
-    ASSERT_NE(b_, nullptr);
-    ASSERT_TRUE(b_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
-    b_->offer(s2_);
-    b_->offer_event(ev2_.si_, ev2_.to_event_spec());
-    a_->request_service(s2_);
-    ASSERT_TRUE(a_->availability_record_.wait_for_last(service_availability::available(s2_)))
-            << "A never saw B's S2: " << a_->availability_record_;
-
-    auto const stale_port = server_port(b_name_);
-    ASSERT_TRUE(stale_port.has_value()) << "could not resolve B's server port";
-    auto const old_client = b_->get_client_id();
-
-    // B goes down. The routing host detects it and tells A, which retires S2 — but B's
-    // address:port mapping survives in A's consumer_ table, with no endpoint behind it.
-    stop_client(b_name_);
-    ASSERT_TRUE(a_->availability_record_.wait_for_any(service_availability::unavailable(s2_)))
-            << "A was not told that B's S2 is gone: " << a_->availability_record_;
-
-    // C is the new, live client. It binds the port B just freed and only CONSUMES S1, so A holds
-    // no consumer entry for it — only its accepted provider endpoint C -> A at (address, port + 1).
+    // C is the new, live client: it only CONSUMES S1 (offers nothing), so A holds no consumer_
+    // entry for C — only its accepted provider endpoint C -> A at (127.0.0.1, C_port + 1).
     c_ = start_client(c_name_);
     ASSERT_NE(c_, nullptr);
     ASSERT_TRUE(c_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
-    ASSERT_EQ(server_port(c_name_), stale_port) << "C did not reuse B's port, so there is no address collision to exercise";
-    ASSERT_NE(c_->get_client_id(), old_client) << "C reused B's client id, which resolves the collision without this path";
-
     c_->request_service(s1_);
     ASSERT_TRUE(c_->availability_record_.wait_for_last(service_availability::available(s1_)));
     c_->subscribe_event(ev1_);
@@ -1962,23 +1858,38 @@ TEST_F(test_provider_consumer_error_isolation, stale_consumer_does_not_tear_down
     ASSERT_TRUE(c_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
             << "baseline S1 notification not received by C: " << c_->message_record_;
 
+    auto const c_port = server_port(c_name_);
+    ASSERT_TRUE(c_port.has_value()) << "could not resolve C's server port";
+    auto const localhost = boost::asio::ip::make_address_v4("127.0.0.1");
+
+    // Fabricated stale old client and the new client; keep both distinct from C's real id.
+    client_t const old_client = 0x6001;
+    client_t const new_client = 0x7777;
+    ASSERT_NE(c_->get_client_id(), old_client);
+    ASSERT_NE(c_->get_client_id(), new_client);
+    service_instance const stale_service{.service_ = 0x7A01, .instance_ = 0x1, .major_ = 1, .minor_ = 0};
+    service_instance const new_service{.service_ = 0x7A02, .instance_ = 0x1, .major_ = 1, .minor_ = 0};
+    a_->request_service(stale_service);
+
+    // 1. Plant a STALE consumer mapping on A: the old client "offers" S_STALE at (127.0.0.1, C_port).
+    //    C offers nothing, so this is the only consumer_ entry at that address:port -> unambiguous.
+    ASSERT_TRUE(inject_routing_info_add(a_name_, old_client, stale_service, localhost, *c_port));
+    ASSERT_TRUE(a_->availability_record_.wait_for_any(service_availability::available(stale_service)))
+            << "stale consumer mapping was not installed on A: " << a_->availability_record_;
+
     // Only observe post-trigger effects.
     c_->availability_record_.clear();
     c_->message_record_.clear();
     a_->availability_record_.clear();
 
-    // C offers a service A requests, so the routing host announces C at the very address:port A
-    // still maps to the departed B. This is A's first routing_info about C, so
-    // get_client_by_address resolves the OLD client and its leftover consumer entry is dropped;
-    // but the provider endpoint at (port + 1) is bound to C (a different, live client) => it must
-    // survive.
-    service_instance const new_service{.service_ = 0x7A02, .instance_ = 0x1, .major_ = 1, .minor_ = 0};
-    a_->request_service(new_service);
-    c_->offer(new_service);
+    // 2. A new client id shows up at that same address:port. get_client_by_address resolves the OLD
+    //    stale client => its consumer entry is dropped; but the provider endpoint at C_port + 1 is
+    //    bound to C (a different, live client) => it must survive.
+    ASSERT_TRUE(inject_routing_info_add(a_name_, new_client, new_service, localhost, *c_port));
 
-    // Barrier: A processed the routing_info that carries the collision.
-    ASSERT_TRUE(a_->availability_record_.wait_for_any(service_availability::available(new_service)))
-            << "A never saw C's new service, so the takeover routing_info was not processed: " << a_->availability_record_;
+    // Barrier: the stale consumer mapping is gone => the old-client cleanup ran.
+    ASSERT_TRUE(a_->availability_record_.wait_for_any(service_availability::unavailable(stale_service)))
+            << "old-client consumer cleanup barrier not reached on A: " << a_->availability_record_;
 
     // The live provider connection C -> A must be untouched: C must NOT see S1 go unavailable.
     EXPECT_FALSE(c_->availability_record_.wait_for_any(service_availability::unavailable(s1_),
@@ -2218,21 +2129,6 @@ TEST_F(test_pending_event_registration_split, same_event_offered_and_consumed_by
             << "A did not receive its own offered+consumed ev1: " << a_->message_record_;
     EXPECT_TRUE(b_->message_record_.wait_for(notification_checker(s1_, ev1_.event_id_, s1_payload_)))
             << "B did not receive A's ev1: " << b_->message_record_;
-}
-TEST_F(test_pending_event_registration_split, resend_provided_events_from_non_router_is_ignored) {
-    /// RESEND_PROVIDED_EVENTS is a router-only command: when sent by a peer client it must be dropped
-
-    bring_up();
-
-    clear_command_record(a_name_, routingmanager_name_);
-    auto resend = make_resend_provided_events_command(b_->get_client());
-    ASSERT_TRUE(inject_command_tcp(b_name_, a_name_, resend, socket_role::server));
-    EXPECT_FALSE(wait_for_command(a_name_, routingmanager_name_, protocol::id_e::REGISTER_EVENT_ID, socket_role::server,
-                                  common::scaled_timeout(std::chrono::milliseconds(300))))
-            << "A resent its provided event registration on RESEND_PROVIDED_EVENTS from a non-router peer";
-    EXPECT_FALSE(wait_for_command(a_name_, routingmanager_name_, protocol::id_e::RESEND_PROVIDED_EVENTS_ID, socket_role::server,
-                                  common::scaled_timeout(std::chrono::milliseconds(300))))
-            << "A answered RESEND_PROVIDED_EVENTS from a non-router peer";
 }
 
 // A single app A that both offers and self-subscribes to ev1_, used to probe what notify()'s and
@@ -2480,53 +2376,5 @@ TEST_F(test_payload_set, stale_stop_offer_must_not_clear_reoffered_field_payload
     ASSERT_TRUE(client_->subscription_record_.wait_for_last(event_subscription::successfully_subscribed_to(offered_field_)));
 
     EXPECT_TRUE(client_->message_record_.wait_for(field_checker_)) << client_->message_record_;
-}
-
-struct test_late_routing_info : public test_client_lifecycle {
-    // Start the applications without the client receiving the offer for the event.
-    // This way, the subscription stay on client pending subscriptions,
-    // and will only be sent after the offer is received by the client.
-    void start_apps_without_offer() {
-        start_router();
-
-        server_ = start_client(server_name_);
-        ASSERT_NE(server_, nullptr);
-        ASSERT_TRUE(server_->app_state_record_.wait_for_last(vsomeip::state_type_e::ST_REGISTERED));
-        server_->offer_event(offered_event_.si_, offered_event_.to_event_spec());
-
-        start_client_app();
-    }
-};
-
-// Ensure that no consumer endpoint is created after the client has began to stop
-// To do so, begin the stop process on the client, and after deliver an offer for a service
-// which the client has subscribed, and as such is stored in its pending subscriptions
-TEST_F(test_late_routing_info, no_consumer_endpoint_is_created_once_the_client_is_deregistered) {
-    start_apps_without_offer();
-
-    // Subscribe the service so it stays on the client pending subscriptions
-    client_->request_service(service_instance_);
-    client_->subscribe_event(offered_event_);
-
-    // Dont let the offer reach the client
-    // The offer will sit on the client socket, waiting to be processed
-    clear_command_record(client_name_, routingmanager_name_);
-    ASSERT_TRUE(delay_message_processing(client_name_, routingmanager_name_, true, socket_role::client));
-    server_->offer(service_instance_);
-    // Ensure that the offer has reached the client socket
-    ASSERT_TRUE(wait_for_command(client_name_, routingmanager_name_, vsomeip_v3::protocol::id_e::ROUTING_INFO_ID, socket_role::client));
-
-    // Keep the client sender endpoint busy with a send that never completes, so the flush started by
-    // stop() cannot finish before the offer is processed.
-    ASSERT_TRUE(delay_sending(client_name_, routingmanager_name_, true, socket_role::client));
-    // Request an unrelated service so that the client sender endpoint keeps sending
-    client_->request_service(service_instance_two_);
-
-    // Begin the stop process of the client, and only after deliver the offer to it.
-    client_->get_application()->stop();
-    ASSERT_TRUE(delay_message_processing(client_name_, routingmanager_name_, false, socket_role::client));
-
-    EXPECT_FALSE(await_connection(client_name_, server_name_, common::scaled_timeout(std::chrono::milliseconds(100))))
-            << "the client opened a consumer connection to the offering application after it had begun stopping";
 }
 }

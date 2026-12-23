@@ -28,48 +28,7 @@
 
 #include <unistd.h>
 
-#include <algorithm>
-#include <chrono>
-#include <condition_variable>
-#include <future>
-#include <memory>
-#include <mutex>
-#include <optional>
-#include <stdexcept>
-#include <string>
-#include <thread>
-
 namespace vsomeip_v3::testing {
-
-// Behaves like an asio_timer, but reports every arming (timer::start() always sets the expiry
-// first) together with its interval. Lets a test tell that a timer was started without having to
-// wait for it to expire.
-class reporting_timer : public abstract_timer {
-public:
-    using on_armed_t = std::function<void(std::chrono::milliseconds)>;
-
-    reporting_timer(boost::asio::io_context& _io, on_armed_t _on_armed) :
-        timer_(std::make_unique<asio_timer>(_io)), on_armed_(std::move(_on_armed)) { }
-
-    void cancel() override { timer_->cancel(); }
-
-    void expires_after(std::chrono::milliseconds _timeout) override {
-        on_armed_(_timeout);
-        timer_->expires_after(_timeout);
-    }
-
-    void expires_at(std::chrono::steady_clock::time_point _expiration) override {
-        ADD_FAILURE() << "reporting_timer was armed through expires_at";
-        timer_->expires_at(_expiration);
-    }
-
-    void async_wait(handler_t _handler) override { timer_->async_wait(std::move(_handler)); }
-
-private:
-    // held as abstract_timer, as asio_timer only implements the interface privately
-    std::unique_ptr<abstract_timer> timer_;
-    on_armed_t on_armed_;
-};
 
 class stub_factory : public abstract_socket_factory {
 public:
@@ -88,9 +47,6 @@ public:
         return std::make_unique<asio_udp_socket>(_io);
     }
     virtual std::unique_ptr<abstract_timer> create_timer(boost::asio::io_context& _io) override {
-        if (on_timer_armed_) {
-            return std::make_unique<reporting_timer>(_io, on_timer_armed_);
-        }
         return std::make_unique<asio_timer>(_io);
     }
     std::shared_ptr<abstract_clock> get_clock() override {
@@ -103,10 +59,6 @@ public:
         return std::make_unique<asio_uds_acceptor>(_io);
     }
 #endif
-
-    // When set, timers created from now on report each arming with its interval. Only a copy is
-    // handed to each timer, so set it before the io threads run and leave it alone afterwards.
-    reporting_timer::on_armed_t on_timer_armed_;
 };
 
 struct test_uds_local_endpoint : base_endpoint_fixture {
@@ -114,14 +66,8 @@ struct test_uds_local_endpoint : base_endpoint_fixture {
         delegate_->impl_ = factory_;
 
         static constexpr char const* path = "uds_local_endpoint_config.json";
-        static constexpr char const* name = "stub";
-        // VSOMEIP_CONFIGURATION overrides the path handed to configuration_impl, and test_main
-        // points it at a generated logger configuration. The per-application variable wins over it.
-        auto const its_variable = std::string{VSOMEIP_ENV_CONFIGURATION} + "_" + name;
-        ::setenv(its_variable.c_str(), path, 1);
         configuration_ = std::make_shared<vsomeip_v3::cfg::configuration_impl>(path);
-        configuration_->load(name);
-        ::unsetenv(its_variable.c_str());
+        configuration_->load("stub");
 
         ON_CALL(*server_routing_host_, get_policy_manager()).WillByDefault(::testing::Return(policy_manager_));
         ON_CALL(*server_routing_host_, get_security()).WillByDefault(::testing::Return(security_));
@@ -160,7 +106,8 @@ struct test_uds_local_endpoint : base_endpoint_fixture {
         return msg;
     }
     void add_offer_service_command(std::vector<std::vector<byte_t>>& _queue) {
-        auto cmd = protocol::create_offer_service_cmd(client_, {.key_ = {.service = 2222, .instance = 1, .major = 1}, .minor_version_ = 0});
+        auto cmd =
+                protocol::create_offer_service_cmd(client_, {.key_ = {.service_ = 2222, .instance_ = 1, .major_ = 1}, .minor_version_ = 0});
         std::vector<byte_t> msg(protocol::wire_size(cmd));
         protocol::serialize(cmd, msg.data());
         _queue.push_back(std::move(msg));
@@ -230,6 +177,7 @@ TEST_F(test_uds_local_endpoint, config_command_leads_to_information_forwarding_t
 
     EXPECT_EQ(received_messages, send_messages);
 }
+
 // The identity reported for the peer (passed in when the consumer endpoint is created) is checked
 // against the one actually read off the socket (SO_PEERCRED) once connected. On a mismatch -- e.g.
 // the client id was re-used by another process -- the connection must not become usable.
@@ -266,10 +214,7 @@ TEST_F(test_uds_local_endpoint, connection_stays_up_when_the_reported_peer_ident
     auto client = create_client_ep(its_real_identity);
 
     bool cleanup_called{false};
-    client->register_cleanup_handler([&](bool _due_to_error) {
-        cleanup_called = true;
-        client->stop(_due_to_error);
-    });
+    client->register_cleanup_handler([&](bool) { cleanup_called = true; });
 
     server->start([this](auto const& ep) {
         server_eps_.push_back(ep);
@@ -284,394 +229,5 @@ TEST_F(test_uds_local_endpoint, connection_stays_up_when_the_reported_peer_ident
     auto config_msg = create_client_config_command();
     client->send(&config_msg[0], static_cast<uint32_t>(config_msg.size()));
     io_.poll();
-
-    client->request_cleanup(false);
-    io_.poll();
-    EXPECT_TRUE(cleanup_called);
-}
-
-TEST_F(test_uds_local_endpoint, a_terminated_endpoint_abandons_the_rest_of_the_burst) {
-
-    auto server = create_server();
-    auto client = create_client_ep();
-    server->start([this](auto const& ep) {
-        server_eps_.push_back(ep);
-        ep->start();
-    });
-    client->start();
-
-    io_.poll();
-
-    // The server keeps a fresh connection as a tmp_connection until the client identifies itself
-    // with a config command; only then is a local_endpoint created and passed to the connection
-    // handler. Any other command sent before that is rejected and breaks the connection.
-    auto config_msg = create_client_config_command();
-    client->send(&config_msg[0], static_cast<uint32_t>(config_msg.size()));
-    io_.poll();
-    ASSERT_FALSE(server_eps_.empty());
-
-    // Terminate the endpoint from within the first dispatch, which is what stop() does when it is
-    // called by an owner while a burst is being processed. The two remaining messages of the burst
-    // must not reach the routing host anymore.
-    std::size_t dispatched{0};
-    ON_CALL(*server_routing_host_, on_message).WillByDefault([&](auto...) {
-        if (++dispatched == 1) {
-            ASSERT_FALSE(server_eps_.empty());
-            server_eps_.front()->stop(true);
-        }
-    });
-    EXPECT_CALL(*server_routing_host_, on_message).Times(1);
-
-    std::vector<std::vector<byte_t>> send_messages;
-    add_offer_service_command(send_messages);
-    add_offer_service_command(send_messages);
-    add_offer_service_command(send_messages);
-    for (auto const& msg : send_messages) {
-        client->send(&msg[0], static_cast<uint32_t>(msg.size()));
-    }
-
-    io_.poll();
-    // no further read may have been armed either
-    io_.poll();
-
-    EXPECT_EQ(dispatched, 1u);
-}
-
-TEST_F(test_uds_local_endpoint, a_flushing_endpoint_does_not_dispatch_incoming_messages) {
-
-    auto server = create_server();
-    auto client = create_client_ep();
-    server->start([this](auto const& ep) {
-        server_eps_.push_back(ep);
-        ep->start();
-    });
-    client->start();
-    io_.poll();
-    auto config_msg = create_client_config_command();
-    client->send(&config_msg[0], static_cast<uint32_t>(config_msg.size()));
-    io_.poll();
-    ASSERT_FALSE(server_eps_.empty());
-
-    std::optional<bool> cleanup_due_to_error;
-    // Deliberately does not stop the endpoint, so that the offers below still reach it after the flush completed.
-    server_eps_.front()->register_cleanup_handler([&](bool _due_to_error) { cleanup_due_to_error = _due_to_error; });
-
-    server_eps_.front()->start_flushing();
-
-    EXPECT_CALL(*server_routing_host_, on_message).Times(0);
-    std::vector<std::vector<byte_t>> send_messages;
-    add_offer_service_command(send_messages);
-    add_offer_service_command(send_messages);
-    add_offer_service_command(send_messages);
-    for (auto const& msg : send_messages) {
-        client->send(&msg[0], static_cast<uint32_t>(msg.size()));
-    }
-    io_.poll();
-
-    // Discarding the incoming messages must not turn the flush into an error.
-    ASSERT_TRUE(cleanup_due_to_error.has_value());
-    EXPECT_FALSE(*cleanup_due_to_error);
-}
-
-// Fixture for the cases that need the io context to be driven by more than one thread: the
-// interleaving under test is a cleanup running on one thread while another is inside on_message.
-struct test_uds_local_endpoint_mt : test_uds_local_endpoint {
-    void connect_and_settle() {
-        server_ = create_server();
-        client_ = create_client_ep();
-        server_->start([this](auto const& ep) {
-            server_eps_.push_back(ep);
-            ep->start();
-        });
-        client_->start();
-        io_.poll();
-        // identifies the client to the server, which only then creates the server side endpoint
-        auto config_msg = create_client_config_command();
-        client_->send(&config_msg[0], static_cast<uint32_t>(config_msg.size()));
-        io_.poll();
-        ASSERT_FALSE(server_eps_.empty());
-    }
-
-    // Blocks every dispatch until release_dispatch() is called, and records when it entered and
-    // when it left.
-    void block_in_on_message() {
-        ON_CALL(*server_routing_host_, on_message).WillByDefault([this](auto...) {
-            {
-                std::unique_lock lk{m_};
-                in_dispatch_ = true;
-            }
-            cv_.notify_all();
-            std::unique_lock lk{m_};
-            cv_.wait(lk, [this] { return release_; });
-            events_.emplace_back("dispatch_end");
-            cv_.notify_all();
-        });
-    }
-
-    void await_dispatch() {
-        std::unique_lock lk{m_};
-        cv_.wait(lk, [this] { return in_dispatch_; });
-    }
-
-    void release_dispatch() {
-        {
-            std::scoped_lock lk{m_};
-            release_ = true;
-        }
-        cv_.notify_all();
-    }
-
-    void run_io(unsigned _threads) {
-        guard_.emplace(boost::asio::make_work_guard(io_));
-        for (unsigned i = 0; i < _threads; ++i) {
-            io_threads_.emplace_back([this] { io_.run(); });
-        }
-    }
-
-    void TearDown() override {
-        release_dispatch();
-        guard_.reset();
-        io_.stop();
-        for (auto& t : io_threads_) {
-            if (t.joinable()) {
-                t.join();
-            }
-        }
-    }
-
-    std::shared_ptr<local_server> server_;
-    std::shared_ptr<local_endpoint> client_;
-
-    std::mutex m_;
-    std::condition_variable cv_;
-    bool in_dispatch_{false};
-    bool release_{false};
-    std::vector<std::string> events_; // guarded by m_
-
-    std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> guard_;
-    std::vector<std::thread> io_threads_;
-};
-
-TEST_F(test_uds_local_endpoint_mt, cleanup_does_not_overlap_a_dispatch_in_flight) {
-
-    connect_and_settle();
-    block_in_on_message();
-
-    server_eps_.front()->register_cleanup_handler([this](bool) {
-        {
-            std::scoped_lock lk{m_};
-            events_.emplace_back("cleanup");
-        }
-        cv_.notify_all();
-    });
-
-    run_io(2);
-
-    std::vector<std::vector<byte_t>> send_messages;
-    add_offer_service_command(send_messages);
-    client_->send(&send_messages[0][0], static_cast<uint32_t>(send_messages[0].size()));
-
-    await_dispatch();
-    // Escalates on the second io thread while the first one is still inside on_message.
-    server_eps_.front()->request_cleanup(true);
-
-    {
-        // Nothing may be recorded yet: the dispatch has not finished, so the cleanup must still be
-        // held back. Without the barrier the cleanup lands here, ahead of "dispatch_end".
-        std::unique_lock lk{m_};
-        EXPECT_FALSE(cv_.wait_for(lk, std::chrono::milliseconds(200), [this] { return !events_.empty(); }))
-                << "cleanup ran while a dispatch was still in flight";
-    }
-
-    release_dispatch();
-
-    std::unique_lock lk{m_};
-    EXPECT_TRUE(cv_.wait_for(lk, std::chrono::seconds(5), [this] { return events_.size() == 2; })) << "cleanup handler was not invoked";
-    EXPECT_EQ(events_, (std::vector<std::string>{"dispatch_end", "cleanup"}));
-}
-
-TEST_F(test_uds_local_endpoint_mt, holding_back_a_cleanup_does_not_park_an_io_thread) {
-
-    connect_and_settle();
-    block_in_on_message();
-
-    server_eps_.front()->register_cleanup_handler([](bool) {});
-
-    run_io(2);
-
-    std::vector<std::vector<byte_t>> send_messages;
-    add_offer_service_command(send_messages);
-    client_->send(&send_messages[0][0], static_cast<uint32_t>(send_messages[0].size()));
-
-    await_dispatch();
-
-    // One io thread is stuck inside on_message. The other has to pick the escalation up, hand the
-    // cleanup over to process() and stay available. Were it to wait for the dispatch to finish
-    // instead, both threads would be parked and nothing queued behind it could run.
-    server_eps_.front()->request_cleanup(true);
-
-    // shared_ptr, so that the promise outlives this test body: if the marker never runs, the task is
-    // still queued when the body returns and only executes during TearDown.
-    auto marker = std::make_shared<std::promise<void>>();
-    auto ran = marker->get_future();
-    boost::asio::post(io_, [marker] { marker->set_value(); });
-
-    EXPECT_EQ(ran.wait_for(std::chrono::seconds(5)), std::future_status::ready)
-            << "no io thread was left to run other work while the dispatch was blocked";
-}
-
-TEST_F(test_uds_local_endpoint_mt, a_flush_completing_during_a_dispatch_is_held_back) {
-
-    connect_and_settle();
-    block_in_on_message();
-
-    server_eps_.front()->register_cleanup_handler([this](bool _due_to_error) {
-        {
-            std::scoped_lock lk{m_};
-            events_.emplace_back(_due_to_error ? "cleanup_error" : "cleanup_flushed");
-        }
-        cv_.notify_all();
-    });
-
-    run_io(2);
-
-    std::vector<std::vector<byte_t>> send_messages;
-    add_offer_service_command(send_messages);
-    client_->send(&send_messages[0][0], static_cast<uint32_t>(send_messages[0].size()));
-
-    await_dispatch();
-    // The send queue is empty, so the flush completes immediately - on the second io thread, while
-    // the first is still inside on_message.
-    server_eps_.front()->start_flushing();
-
-    {
-        std::unique_lock lk{m_};
-        EXPECT_FALSE(cv_.wait_for(lk, std::chrono::milliseconds(200), [this] { return !events_.empty(); }))
-                << "flush cleanup ran while a dispatch was still in flight";
-    }
-
-    release_dispatch();
-
-    std::unique_lock lk{m_};
-    EXPECT_TRUE(cv_.wait_for(lk, std::chrono::seconds(5), [this] { return events_.size() == 2; })) << "cleanup handler was not invoked";
-    // A completed flush is a deliberate shutdown, so it must not be reported as an error.
-    EXPECT_EQ(events_, (std::vector<std::string>{"dispatch_end", "cleanup_flushed"}));
-}
-
-TEST_F(test_uds_local_endpoint_mt, a_flush_started_during_a_dispatch_drops_the_rest_of_the_burst) {
-
-    connect_and_settle();
-    block_in_on_message();
-    // Only the first message of the burst may be dispatched.
-    EXPECT_CALL(*server_routing_host_, on_message).Times(1);
-
-    server_eps_.front()->register_cleanup_handler([this](bool _due_to_error) {
-        {
-            std::scoped_lock lk{m_};
-            events_.emplace_back(_due_to_error ? "cleanup_error" : "cleanup_flushed");
-        }
-        cv_.notify_all();
-    });
-
-    run_io(2);
-
-    // Both messages go out in a single write, so that they are received as one burst.
-    std::vector<std::vector<byte_t>> send_messages;
-    add_offer_service_command(send_messages);
-    add_offer_service_command(send_messages);
-    std::vector<byte_t> burst;
-    for (auto const& msg : send_messages) {
-        burst.insert(burst.end(), msg.begin(), msg.end());
-    }
-    client_->send(&burst[0], static_cast<uint32_t>(burst.size()));
-
-    await_dispatch();
-    server_eps_.front()->start_flushing();
-    release_dispatch();
-
-    std::unique_lock lk{m_};
-    EXPECT_TRUE(cv_.wait_for(lk, std::chrono::seconds(5), [this] { return events_.size() == 2; })) << "cleanup handler was not invoked";
-    EXPECT_EQ(events_, (std::vector<std::string>{"dispatch_end", "cleanup_flushed"}));
-}
-
-TEST_F(test_uds_local_endpoint_mt, a_flush_started_during_the_last_dispatch_does_not_start_the_sanity_timer) {
-
-    connect_and_settle();
-    block_in_on_message();
-
-    // The partial message sanity timer is the only 5s timer of a local endpoint (see process()), so
-    // an arming with that interval is the sanity timer being started. Must be set before run_io(),
-    // as the timer is only created on the first partial read, on an io thread.
-    factory_->on_timer_armed_ = [this](std::chrono::milliseconds _timeout) {
-        if (_timeout == std::chrono::seconds(5)) {
-            {
-                std::scoped_lock lk{m_};
-                events_.emplace_back("sanity_timer_armed");
-            }
-            cv_.notify_all();
-        }
-    };
-
-    server_eps_.front()->register_cleanup_handler([this](bool _due_to_error) {
-        {
-            std::scoped_lock lk{m_};
-            events_.emplace_back(_due_to_error ? "cleanup_error" : "cleanup_flushed");
-        }
-        cv_.notify_all();
-    });
-
-    run_io(2);
-
-    // A complete offer followed by a truncated one, in a single write: the only message that can be
-    // dispatched is the last one of the burst, and a partial message remains in the buffer after it.
-    std::vector<std::vector<byte_t>> send_messages;
-    add_offer_service_command(send_messages);
-    add_offer_service_command(send_messages);
-    std::vector<byte_t> burst{send_messages[0]};
-    burst.insert(burst.end(), send_messages[1].begin(), send_messages[1].end() - 2);
-    client_->send(&burst[0], static_cast<uint32_t>(burst.size()));
-
-    await_dispatch();
-    server_eps_.front()->start_flushing();
-    release_dispatch();
-
-    std::unique_lock lk{m_};
-    EXPECT_TRUE(cv_.wait_for(lk, std::chrono::seconds(5), [this] {
-        return std::find(events_.begin(), events_.end(), "cleanup_flushed") != events_.end();
-    })) << "cleanup handler was not invoked";
-    // Were the flush not noticed after the last dispatch, the same process() call would go on to arm
-    // the sanity timer for the partial message, right after running the held back flushed cleanup.
-    // The short wait covers that.
-    EXPECT_FALSE(cv_.wait_for(lk, std::chrono::milliseconds(200), [this] {
-        return std::find(events_.begin(), events_.end(), "sanity_timer_armed") != events_.end();
-    })) << "the sanity timer was started on the flushing endpoint";
-    EXPECT_EQ(events_, (std::vector<std::string>{"dispatch_end", "cleanup_flushed"}));
-}
-
-TEST_F(test_uds_local_endpoint, clean_endpoint_runs_on_io_context) {
-
-    auto server = create_server();
-    auto client = create_client_ep();
-    server->start([this](auto const& ep) {
-        server_eps_.push_back(ep);
-        ep->start();
-    });
-    client->start();
-    io_.poll();
-    auto config_msg = create_client_config_command();
-    client->send(&config_msg[0], static_cast<uint32_t>(config_msg.size()));
-    io_.poll();
-    ASSERT_FALSE(server_eps_.empty());
-
-    bool cleaned_up{false};
-    server_eps_.front()->register_cleanup_handler([&cleaned_up](bool) { cleaned_up = true; });
-
-    // Asking the endpoint to tear itself down is what every owner is expected to do instead. The
-    // handler lands posted, so the teardown is only complete once the io context ran it.
-    server_eps_.front()->request_cleanup(true);
-    EXPECT_FALSE(cleaned_up);
-    io_.poll();
-    EXPECT_TRUE(cleaned_up);
-    EXPECT_NO_THROW(server_eps_.front()->stop(true));
 }
 }

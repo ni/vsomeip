@@ -6,7 +6,6 @@
 #pragma once
 
 #include "../../routing/include/routing_manager_host.hpp"
-#include "../../utility/include/async.hpp"
 
 #include "../../security/include/policy_manager_impl.hpp"
 #include "../../security/include/security.hpp"
@@ -51,7 +50,7 @@ public:
     ~routing_application();
 
     void start() const;
-    async::hook stop() const;
+    void stop() const;
 
     void set_routing_state(routing_state_internal_e _routing_state) const;
     bool update_service_configuration(service_t _service, instance_t _instance, uint16_t _port, bool _reliable, bool _magic_cookies_enabled,
@@ -80,7 +79,6 @@ private:
     client_t get_client() const override;
     void set_client(const client_t& _client) override;
     session_t get_session(bool _is_request) override;
-    void set_session(session_t _session) override;
 
     vsomeip_sec_client_t get_sec_client() const override;
     uid_t get_sec_client_uid() const override;
@@ -92,6 +90,7 @@ private:
 
     void on_availability(service_t _service, instance_t _instance, availability_state_e _state, major_version_t _major = DEFAULT_MAJOR,
                          minor_version_t _minor = DEFAULT_MINOR) override;
+    void reset_availability_state(service_t _service, instance_t _instance, major_version_t _major, minor_version_t _minor) override;
     void on_state(state_type_e _state) override;
     void on_message(std::shared_ptr<message>&& _message) override;
     void on_subscription(service_t _service, instance_t _instance, eventgroup_t _eventgroup, client_t _client,
@@ -111,7 +110,7 @@ private:
 
     boost::asio::io_context& io_;
     std::mutex mtx_;
-    session_t session_{1};
+    session_t session_{0};
 
     // to suffice the routing_manager_host interface
     std::string const name_;

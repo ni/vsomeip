@@ -48,7 +48,7 @@ configuration::~configuration() { }
 #endif
 
 application_impl::application_impl(const std::string& _name, const std::string& _path) :
-    runtime_{runtime::get()}, plugin_manager_{plugin_manager_impl::get()}, client_{VSOMEIP_CLIENT_UNSET}, session_{1},
+    runtime_{runtime::get()}, plugin_manager_{plugin_manager_impl::get()}, client_{VSOMEIP_CLIENT_UNSET}, session_{0},
     is_initialized_{false}, name_{_name}, path_{_path},
 #if defined(__linux__) || defined(__QNX__)
     start_thread_{0},
@@ -82,7 +82,7 @@ bool application_impl::init() {
     // load configuration from module
 
     // load default module
-    configuration_ = configuration_plugin_impl::get().get_configuration(name_, path_);
+    configuration_ = configuration_plugin_impl::get()->get_configuration(name_, path_);
     VSOMEIP_INFO << "Configuration module loaded.";
 
     // Elect the routing host before init() queries the configuration: load()
@@ -179,56 +179,65 @@ bool application_impl::init() {
         }
     }
 
-    VSOMEIP_INFO << "Initializing vsomeip (" VSOMEIP_VERSION ") application \"" << name_ << "\".";
-    client_ = configuration_->get_id(name_);
+    std::shared_ptr<configuration> its_configuration = get_configuration();
+    if (its_configuration) {
+        VSOMEIP_INFO << "Initializing vsomeip (" VSOMEIP_VERSION ") application \"" << name_ << "\".";
+        client_ = its_configuration->get_id(name_);
 
-    // Max dispatchers is the configured maximum number of dispatchers and
-    // the main dispatcher
-    max_dispatchers_ = configuration_->get_max_dispatchers(name_) + 1;
-    max_dispatch_time_ = configuration_->get_max_dispatch_time(name_);
+        // Max dispatchers is the configured maximum number of dispatchers and
+        // the main dispatcher
+        max_dispatchers_ = its_configuration->get_max_dispatchers(name_) + 1;
+        max_dispatch_time_ = its_configuration->get_max_dispatch_time(name_);
 
-    has_session_handling_ = configuration_->has_session_handling(name_);
-    if (!has_session_handling_) {
-        VSOMEIP_INFO << "Application: " << name_ << " has session handling switched off!";
-    }
-
-    // Tracing
-    trace_connector_ = std::make_shared<trace::connector_impl>(configuration_->get_trace());
-
-    if (is_routing_manager_host_) {
-        VSOMEIP_INFO << "Instantiating routing manager [Host].";
-        const diagnosis_t its_diagnosis = configuration_->get_diagnosis_address();
-        const diagnosis_t its_diagnosis_mask = configuration_->get_diagnosis_mask();
-
-        VSOMEIP_INFO << "Client IDs start at 0x" << hex4(utility::get_client_id_base(its_diagnosis, its_diagnosis_mask)) << " (diagnosis 0x"
-                     << hex2(static_cast<uint8_t>(its_diagnosis)) << ", mask 0x" << hex4(its_diagnosis_mask) << ").";
-        if (client_ == VSOMEIP_CLIENT_UNSET) {
-            client_ = utility::get_client_id_base(its_diagnosis, its_diagnosis_mask);
-            utility::request_client_id(configuration_, name_, client_);
+        has_session_handling_ = its_configuration->has_session_handling(name_);
+        if (!has_session_handling_) {
+            VSOMEIP_INFO << "Application: " << name_ << " has session handling switched off!";
         }
-        routing_app_ = std::make_unique<routing_application>(io_, configuration_, name_, policy_manager_, security_, trace_connector_);
+
+        // Tracing
+        trace_connector_ = std::make_shared<trace::connector_impl>(its_configuration->get_trace());
+
+        if (is_routing_manager_host_) {
+            VSOMEIP_INFO << "Instantiating routing manager [Host].";
+            const diagnosis_t its_diagnosis = configuration_->get_diagnosis_address();
+            const diagnosis_t its_diagnosis_mask = configuration_->get_diagnosis_mask();
+
+            VSOMEIP_INFO << "Client IDs start at 0x" << hex4(utility::get_client_id_base(its_diagnosis, its_diagnosis_mask))
+                         << " (diagnosis 0x" << hex2(static_cast<uint8_t>(its_diagnosis)) << ", mask 0x" << hex4(its_diagnosis_mask)
+                         << ").";
+            if (client_ == VSOMEIP_CLIENT_UNSET) {
+                client_ = utility::get_client_id_base(its_diagnosis, its_diagnosis_mask);
+                utility::request_client_id(configuration_, name_, client_);
+            }
+            routing_app_ = std::make_unique<routing_application>(io_, configuration_, name_, policy_manager_, security_, trace_connector_);
+        }
+        VSOMEIP_INFO << "Instantiating routing manager [Proxy].";
+        routing_ = std::make_shared<routing_manager_client>(this, client_side_logging_, client_side_logging_filter_, trace_connector_);
+
+        routing_->init();
+
+        VSOMEIP_INFO << "Application(" << (name_ != "" ? name_ : "unnamed") << ", " << hex4(client_) << ") is initialized ("
+                     << max_dispatchers_ << ", " << max_dispatch_time_ << ").";
+
+        is_initialized_ = true;
     }
 
-    VSOMEIP_INFO << "Instantiating routing manager [Proxy].";
-    routing_ = std::make_shared<routing_manager_client>(this, client_side_logging_, client_side_logging_filter_, trace_connector_);
-    routing_->init();
-
-    VSOMEIP_INFO << "Application(" << (name_ != "" ? name_ : "unnamed") << ", " << hex4(client_) << ") is initialized (" << max_dispatchers_
-                 << ", " << max_dispatch_time_ << ").";
-
-    is_initialized_ = true;
-
-    auto its_plugins = configuration_->get_plugins(name_);
-    auto its_app_plugin_info = its_plugins.find(plugin_type_e::APPLICATION_PLUGIN);
-    if (its_app_plugin_info != its_plugins.end()) {
-        for (auto its_library : its_app_plugin_info->second) {
-            auto its_application_plugin = plugin_manager_->get_plugin(plugin_type_e::APPLICATION_PLUGIN, its_library);
-            if (its_application_plugin) {
-                VSOMEIP_INFO << "Client 0x" << hex4(get_client()) << " Loading plug-in library: " << its_library << " succeeded!";
-                std::dynamic_pointer_cast<application_plugin>(its_application_plugin)
-                        ->on_application_state_change(name_, application_plugin_state_e::STATE_INITIALIZED);
+    if (configuration_) {
+        auto its_plugins = configuration_->get_plugins(name_);
+        auto its_app_plugin_info = its_plugins.find(plugin_type_e::APPLICATION_PLUGIN);
+        if (its_app_plugin_info != its_plugins.end()) {
+            for (auto its_library : its_app_plugin_info->second) {
+                auto its_application_plugin = plugin_manager_->get_plugin(plugin_type_e::APPLICATION_PLUGIN, its_library);
+                if (its_application_plugin) {
+                    VSOMEIP_INFO << "Client 0x" << hex4(get_client()) << " Loading plug-in library: " << its_library << " succeeded!";
+                    std::dynamic_pointer_cast<application_plugin>(its_application_plugin)
+                            ->on_application_state_change(name_, application_plugin_state_e::STATE_INITIALIZED);
+                }
             }
         }
+    } else {
+        std::cerr << "Configuration module could not be loaded!" << std::endl;
+        std::exit(EXIT_FAILURE);
     }
 
     VSOMEIP_INFO_P << "End of init, application \"" << name_ << "\" (" << hex4(client_) << ")";
@@ -455,7 +464,7 @@ void application_impl::start() {
 
     {
         std::scoped_lock its_lock{handlers_mutex_};
-        availability_dispatch_order_.clear();
+        availability_handlers_.clear();
     }
 
     stopping_ = false;
@@ -512,24 +521,20 @@ void application_impl::stop() {
                     // no io thread is pushing any task into the queue
                     // -> now we can clear all pending tasks
                     std::scoped_lock its_handler_lock{handlers_mutex_};
-                    subscription_dispatch_order_.clear();
+                    subscription_handlers_.clear();
                 }
                 if (routing_app_) {
-                    // the router's routing endpoints are torn down through their own cleanup
-                    // handlers, so the io context has to keep running until they report back
-                    routing_app_->stop().then([this, inner_weak_self = weak_from_this()] {
-                        if (auto inner_self = inner_weak_self.lock(); inner_self) {
-                            io_.stop();
-                        }
-                    });
-                    return;
+                    routing_app_->stop();
                 }
 
                 io_.stop();
             }
         };
-
-        routing_->stop().then(finalize_stop);
+        if (routing_) {
+            routing_->stop().then(finalize_stop);
+        } else {
+            finalize_stop();
+        }
     });
 }
 
@@ -685,9 +690,9 @@ void application_impl::register_availability_handler(service_t _service, instanc
                                                      major_version_t _major, minor_version_t _minor) {
 
     {
-        std::scoped_lock availability_lock{availability_callbacks_mutex_};
+        std::scoped_lock availability_lock{availability_mutex_};
         // A pre-existing handler for this service/instance and major is silently replaced, so warn users.
-        if (auto its_service = availability_callbacks_.find({_service, _instance}); its_service != availability_callbacks_.end()) {
+        if (auto its_service = availability_.find({_service, _instance}); its_service != availability_.end()) {
             if (its_service->second.find(_major) != its_service->second.end()) {
                 warn_duplicate_registration("Availability handler", _service, _instance, _major, _minor);
             }
@@ -706,8 +711,8 @@ void application_impl::register_availability_handler(service_t _service, instanc
 void application_impl::register_availability_handler(service_t _service, instance_t _instance, const availability_state_handler_t& _handler,
                                                      major_version_t _major, minor_version_t _minor) {
     {
-        std::scoped_lock availability_lock{availability_callbacks_mutex_};
-        if (auto its_service = availability_callbacks_.find({_service, _instance}); its_service != availability_callbacks_.end()) {
+        std::scoped_lock availability_lock{availability_mutex_};
+        if (auto its_service = availability_.find({_service, _instance}); its_service != availability_.end()) {
             if (its_service->second.find(_major) != its_service->second.end()) {
                 warn_duplicate_registration("Availability handler", _service, _instance, _major, _minor);
             }
@@ -723,27 +728,35 @@ void application_impl::register_availability_handler_internal(service_t _service
                                                               const availability_state_handler_t& _handler, major_version_t _major,
                                                               minor_version_t _minor) {
 
-    // Seeded under the routing manager's consumer_mutex_, so registration cannot race an availability change.
-    auto its_register = [this, &_handler, _service, _instance, _major, _minor](bool _is_available, const available_t& _replay) {
-        std::scoped_lock availability_lock{availability_callbacks_mutex_};
-        register_availability_handler_unlocked(_service, _instance, _handler, _major, _minor, _is_available, _replay);
+    // Register the handler atomically with the availability state it is initialized against the routing manager reads the state under
+    // consumer_mutex_ and calls back to register the handler.
+    auto its_register = [&](bool _is_available) {
+        std::scoped_lock availability_lock{availability_mutex_};
+        register_availability_handler_unlocked(_service, _instance, _handler, _major, _minor, _is_available);
     };
 
     if (routing_) {
-        routing_->resolve_availability(_service, _instance, _major, _minor, its_register);
+        // The routing manager owns the availability table: under consumer_mutex_ it registers the handler against
+        // the current state and, for wildcard registrations, decides on its own to replay the available instances.
+        routing_->register_availability_handler(_service, _instance, _major, _minor, its_register);
     } else {
         // No routing manager yet: register as not-available; a later on_availability() will update the handler.
-        its_register(false, {});
+        its_register(false);
     }
 }
 
 void application_impl::register_availability_handler_unlocked(service_t _service, instance_t _instance,
                                                               const availability_state_handler_t& _handler, major_version_t _major,
-                                                              minor_version_t _minor, bool _is_available, const available_t& _replay) {
-    availability_callbacks_[{_service, _instance}][_major][_minor] = _handler;
+                                                              minor_version_t _minor, bool _is_available) {
+    const availability_state_e its_state = _is_available ? availability_state_e::AS_AVAILABLE : availability_state_e::AS_UNKNOWN;
 
-    auto add_sync_handler = [&](service_t _srvc, instance_t _nstnc, availability_state_e _stt) {
-        auto its_sync_handler = std::make_shared<sync_handler>([_handler, _srvc, _nstnc, _stt]() { _handler(_srvc, _nstnc, _stt); });
+    availability_state_t its_availability_state;
+    set_availability_state(its_availability_state, _service, _instance, _major, _minor, its_state);
+
+    availability_[{_service, _instance}][_major][_minor] = std::make_pair(_handler, its_availability_state);
+
+    auto add_sync_handler = [&](service_t _srvc, instance_t _nstnc, const availability_state_handler_t& _hndlr, availability_state_e _stt) {
+        auto its_sync_handler = std::make_shared<sync_handler>([_hndlr, _srvc, _nstnc, _stt]() { _hndlr(_srvc, _nstnc, _stt); });
         its_sync_handler->handler_type_ = handler_type_e::AVAILABILITY;
         its_sync_handler->service_id_ = _srvc;
         its_sync_handler->instance_id_ = _nstnc;
@@ -752,35 +765,23 @@ void application_impl::register_availability_handler_unlocked(service_t _service
 
     std::scoped_lock handlers_lock(handlers_mutex_);
     if (_service != ANY_SERVICE && _instance != ANY_INSTANCE) {
-        add_sync_handler(_service, _instance, _is_available ? availability_state_e::AS_AVAILABLE : availability_state_e::AS_UNKNOWN);
-    } else {
-        // Replay to *this* handler only; on_availability() would reach every matching handler. The version
-        // filter mirrors on_availability()'s, which is stricter than the routing manager's.
-        for (const auto& [its_service, its_instances] : _replay) {
-            for (const auto& [its_instance, its_majors] : its_instances) {
-                for (const auto& [its_major, its_minor] : its_majors) {
-                    if ((_major == ANY_MAJOR || _major == its_major) && (_minor == ANY_MINOR || _minor <= its_minor)) {
-                        add_sync_handler(its_service, its_instance, availability_state_e::AS_AVAILABLE);
-                    }
-                }
-            }
-        }
+        add_sync_handler(_service, _instance, _handler, its_state);
     }
     dispatcher_condition_.notify_all();
 }
 
 void application_impl::unregister_availability_handler(service_t _service, instance_t _instance, major_version_t _major,
                                                        minor_version_t _minor) {
-    std::scoped_lock its_lock{availability_callbacks_mutex_};
+    std::scoped_lock its_lock{availability_mutex_};
 
-    if (auto found_si = availability_callbacks_.find({_service, _instance}); found_si != availability_callbacks_.end()) {
+    if (auto found_si = availability_.find({_service, _instance}); found_si != availability_.end()) {
         if (auto found_major = found_si->second.find(_major); found_major != found_si->second.end()) {
             if (auto found_minor = found_major->second.find(_minor); found_minor != found_major->second.end()) {
                 found_major->second.erase(_minor);
                 if (!found_major->second.size()) {
                     found_si->second.erase(_major);
                     if (!found_si->second.size()) {
-                        availability_callbacks_.erase(found_si);
+                        availability_.erase(found_si);
                     }
                 }
             }
@@ -794,29 +795,29 @@ void application_impl::on_subscription(service_t _service, instance_t _instance,
 
     // A sync_handler needs to be created to guarantee order of callback invocations,
     // irrespective of (un)registration of any handler
-    auto its_sync_handler = std::make_shared<sync_handler>([this, _service, _instance, _eventgroup, _client, _subscribed,
-                                                            sec_client = *_sec_client, env = _env, continuation = _accepted_cb,
-                                                            weak_self = weak_from_this()] {
-        if (auto self = weak_self.lock(); self) {
-            subscription_handler_sec_t handler;
-            async_subscription_handler_sec_t async_handler;
-            {
-                std::scoped_lock its_lock{subscription_callbacks_mutex_};
-                if (auto found_si = subscription_callbacks_.find({_service, _instance}); found_si != subscription_callbacks_.end()) {
-                    if (auto found_eventgroup = found_si->second.find(_eventgroup); found_eventgroup != found_si->second.end()) {
-                        std::tie(handler, async_handler) = found_eventgroup->second;
+    auto its_sync_handler =
+            std::make_shared<sync_handler>([this, _service, _instance, _eventgroup, _client, _subscribed, sec_client = *_sec_client,
+                                            env = _env, continuation = _accepted_cb, weak_self = weak_from_this()] {
+                if (auto self = weak_self.lock(); self) {
+                    subscription_handler_sec_t handler;
+                    async_subscription_handler_sec_t async_handler;
+                    {
+                        std::scoped_lock its_lock{subscription_mutex_};
+                        if (auto found_si = subscription_.find({_service, _instance}); found_si != subscription_.end()) {
+                            if (auto found_eventgroup = found_si->second.find(_eventgroup); found_eventgroup != found_si->second.end()) {
+                                std::tie(handler, async_handler) = found_eventgroup->second;
+                            }
+                        }
+                    }
+                    if (handler) {
+                        continuation(handler(_client, &sec_client, env, _subscribed));
+                    } else if (async_handler) {
+                        async_handler(_client, &sec_client, env, _subscribed, continuation);
+                    } else {
+                        continuation(true);
                     }
                 }
-            }
-            if (handler) {
-                continuation(handler(_client, &sec_client, env, _subscribed));
-            } else if (async_handler) {
-                async_handler(_client, &sec_client, env, _subscribed, continuation);
-            } else {
-                continuation(true);
-            }
-        }
-    });
+            });
     its_sync_handler->service_id_ = _service;
     its_sync_handler->instance_id_ = _instance;
     its_sync_handler->eventgroup_id_ = _eventgroup;
@@ -860,24 +861,24 @@ void application_impl::register_subscription_handler(service_t _service, instanc
 
     const bool offered = routing_ && routing_->is_offered(_service, _instance);
 
-    std::scoped_lock<std::mutex> its_lock(subscription_callbacks_mutex_);
-    if (auto found = subscription_callbacks_.find({_service, _instance});
-        found != subscription_callbacks_.end() && found->second.find(_eventgroup) != found->second.end()) {
+    std::scoped_lock<std::mutex> its_lock(subscription_mutex_);
+    if (auto found = subscription_.find({_service, _instance});
+        found != subscription_.end() && found->second.find(_eventgroup) != found->second.end()) {
         warn_duplicate_registration("Subscription handler", _service, _instance, _eventgroup);
     }
     if (offered) {
         warn_late_registration("Subscription handler", _service, _instance, "offer");
     }
-    subscription_callbacks_[{_service, _instance}][_eventgroup] = std::make_pair(_handler, nullptr);
+    subscription_[{_service, _instance}][_eventgroup] = std::make_pair(_handler, nullptr);
 }
 
 void application_impl::unregister_subscription_handler(service_t _service, instance_t _instance, eventgroup_t _eventgroup) {
-    std::scoped_lock its_lock{subscription_callbacks_mutex_};
-    if (auto found_si = subscription_callbacks_.find({_service, _instance}); found_si != subscription_callbacks_.end()) {
+    std::scoped_lock its_lock{subscription_mutex_};
+    if (auto found_si = subscription_.find({_service, _instance}); found_si != subscription_.end()) {
         if (auto found_eventgroup = found_si->second.find(_eventgroup); found_eventgroup != found_si->second.end()) {
             found_si->second.erase(_eventgroup);
             if (found_si->second.empty()) {
-                subscription_callbacks_.erase(found_si);
+                subscription_.erase(found_si);
             }
         }
     }
@@ -989,8 +990,8 @@ void application_impl::register_message_handler(service_t _service, instance_t _
 }
 
 void application_impl::unregister_message_handler(service_t _service, instance_t _instance, method_t _method) {
-    std::scoped_lock its_lock{message_callbacks_mutex_};
-    message_callbacks_.erase(to_members_key(_service, _instance, _method));
+    std::scoped_lock its_lock{members_mutex_};
+    members_.erase(to_members_key(_service, _instance, _method));
 }
 
 void application_impl::offer_event(service_t _service, instance_t _instance, event_t _notifier, const std::set<eventgroup_t>& _eventgroups,
@@ -1094,19 +1095,12 @@ session_t application_impl::get_session(bool _is_request) {
     }
 
     std::scoped_lock its_lock{session_mutex_};
-    auto const its_session = session_++;
-    if (0 == session_) {
+    if (0 == ++session_) {
         // Smallest allowed session identifier
         session_ = 1;
     }
 
-    return its_session;
-}
-
-void application_impl::set_session(session_t _session) {
-    std::scoped_lock its_lock{session_mutex_};
-    // Session id 0 is not allowed.
-    session_ = (_session == 0) ? 1 : _session;
+    return session_;
 }
 
 vsomeip_sec_client_t application_impl::get_sec_client() const {
@@ -1197,38 +1191,80 @@ void application_impl::on_state(state_type_e _state) {
     }
 }
 
+availability_state_e application_impl::get_availability_state(const availability_state_t& _availability_state, service_t _service,
+                                                              instance_t _instance, major_version_t _major, minor_version_t _minor) const {
+    availability_state_e its_state{availability_state_e::AS_UNKNOWN};
+
+    if (auto found_service = _availability_state.find(_service); found_service != _availability_state.end()) {
+        if (auto found_instance = found_service->second.find(_instance); found_instance != found_service->second.end()) {
+            if (auto found_major = found_instance->second.find(_major); found_major != found_instance->second.end()) {
+                if (auto found_minor = found_major->second.find(_minor); found_minor != found_major->second.end()) {
+                    its_state = found_minor->second;
+                }
+            }
+        }
+    }
+
+    return its_state;
+}
+
+void application_impl::set_availability_state(availability_state_t& _availability_state, service_t _service, instance_t _instance,
+                                              major_version_t _major, minor_version_t _minor, availability_state_e _state) const {
+    _availability_state[_service][_instance][_major][_minor] = _state;
+}
+
 void application_impl::on_availability(service_t _service, instance_t _instance, availability_state_e _state, major_version_t _major,
                                        minor_version_t _minor) {
 
     std::vector<availability_state_handler_t> its_handlers;
     {
-        std::scoped_lock availability_lock{availability_callbacks_mutex_};
+        std::scoped_lock availability_lock{availability_mutex_};
 
-        // The routing manager client only calls in on a real transition, so every match is notified.
-        auto collect_handlers = [&](availability_major_minor_t& _av_ma_mi_it, major_version_t _match_major) {
-            auto found_major = _av_ma_mi_it.find(_match_major);
-            if (found_major == _av_ma_mi_it.end()) {
-                return;
-            }
-            for (int32_t mi = static_cast<int32_t>(_minor); mi >= 0; mi--) {
-                auto found_minor = found_major->second.find(static_cast<minor_version_t>(mi));
-                if (found_minor != found_major->second.end()) {
-                    its_handlers.push_back(found_minor->second);
+        auto find_matching_handler = [&](availability_major_minor_t& _av_ma_mi_it) {
+            auto found_major = _av_ma_mi_it.find(_major);
+            if (found_major != _av_ma_mi_it.end()) {
+                for (int32_t mi = static_cast<int32_t>(_minor); mi >= 0; mi--) {
+                    auto found_minor = found_major->second.find(static_cast<minor_version_t>(mi));
+                    if (found_minor != found_major->second.end()) {
+                        if (get_availability_state(found_minor->second.second, _service, _instance, _major, _minor) != _state) {
+                            its_handlers.push_back(found_minor->second.first);
+                            set_availability_state(found_minor->second.second, _service, _instance, _major, _minor, _state);
+                        }
+                    }
+                }
+                auto found_any_minor = found_major->second.find(ANY_MINOR);
+                if (found_any_minor != found_major->second.end()) {
+                    if (get_availability_state(found_any_minor->second.second, _service, _instance, _major, _minor) != _state) {
+                        its_handlers.push_back(found_any_minor->second.first);
+                        set_availability_state(found_any_minor->second.second, _service, _instance, _major, _minor, _state);
+                    }
                 }
             }
-            if (auto found_any_minor = found_major->second.find(ANY_MINOR); found_any_minor != found_major->second.end()) {
-                its_handlers.push_back(found_any_minor->second);
+            found_major = _av_ma_mi_it.find(ANY_MAJOR);
+            if (found_major != _av_ma_mi_it.end()) {
+                for (int32_t mi = static_cast<int32_t>(_minor); mi >= 0; mi--) {
+                    auto found_minor = found_major->second.find(static_cast<minor_version_t>(mi));
+                    if (found_minor != found_major->second.end()) {
+                        if (get_availability_state(found_minor->second.second, _service, _instance, _major, _minor) != _state) {
+                            its_handlers.push_back(found_minor->second.first);
+                            set_availability_state(found_minor->second.second, _service, _instance, _major, _minor, _state);
+                        }
+                    }
+                }
+                auto found_any_minor = found_major->second.find(ANY_MINOR);
+                if (found_any_minor != found_major->second.end()) {
+                    if (get_availability_state(found_any_minor->second.second, _service, _instance, _major, _minor) != _state) {
+                        its_handlers.push_back(found_any_minor->second.first);
+                        set_availability_state(found_any_minor->second.second, _service, _instance, _major, _minor, _state);
+                    }
+                }
             }
         };
 
         for (const service_instance_t si : {service_instance_t{_service, _instance}, service_instance_t{_service, ANY_INSTANCE},
                                             service_instance_t{ANY_SERVICE, _instance}, service_instance_t{ANY_SERVICE, ANY_INSTANCE}}) {
-            if (auto found = availability_callbacks_.find(si); found != availability_callbacks_.end()) {
-                collect_handlers(found->second, _major);
-                if (_major != ANY_MAJOR) {
-                    // find(_major) already covered this bucket when the event major is ANY_MAJOR.
-                    collect_handlers(found->second, ANY_MAJOR);
-                }
+            if (auto found = availability_.find(si); found != availability_.end()) {
+                find_matching_handler(found->second);
             }
         }
         {
@@ -1250,6 +1286,50 @@ void application_impl::on_availability(service_t _service, instance_t _instance,
     }
 }
 
+void application_impl::reset_availability_state(service_t _service, instance_t _instance, major_version_t _major, minor_version_t _minor) {
+    std::scoped_lock availability_lock{availability_mutex_};
+
+    auto reset_availability_states = [this, _service, _instance, _major, _minor](availability_major_minor_t& _av_ma_mi_it) {
+        auto found_major = _av_ma_mi_it.find(_major);
+        if (found_major != _av_ma_mi_it.end()) {
+            for (int32_t mi = static_cast<int32_t>(_minor); mi >= 0; mi--) {
+                auto found_minor = found_major->second.find(static_cast<minor_version_t>(mi));
+                if (found_minor != found_major->second.end()) {
+                    set_availability_state(found_minor->second.second, _service, _instance, _major, _minor,
+                                           availability_state_e::AS_UNKNOWN);
+                }
+            }
+            auto found_any_minor = found_major->second.find(ANY_MINOR);
+            if (found_any_minor != found_major->second.end()) {
+                set_availability_state(found_any_minor->second.second, _service, _instance, _major, _minor,
+                                       availability_state_e::AS_UNKNOWN);
+            }
+        }
+        found_major = _av_ma_mi_it.find(ANY_MAJOR);
+        if (found_major != _av_ma_mi_it.end()) {
+            for (int32_t mi = static_cast<int32_t>(_minor); mi >= 0; mi--) {
+                auto found_minor = found_major->second.find(static_cast<minor_version_t>(mi));
+                if (found_minor != found_major->second.end()) {
+                    set_availability_state(found_minor->second.second, _service, _instance, _major, _minor,
+                                           availability_state_e::AS_UNKNOWN);
+                }
+            }
+            auto found_any_minor = found_major->second.find(ANY_MINOR);
+            if (found_any_minor != found_major->second.end()) {
+                set_availability_state(found_any_minor->second.second, _service, _instance, _major, _minor,
+                                       availability_state_e::AS_UNKNOWN);
+            }
+        }
+    };
+
+    for (const service_instance_t si : {service_instance_t{_service, _instance}, service_instance_t{_service, ANY_INSTANCE},
+                                        service_instance_t{ANY_SERVICE, _instance}, service_instance_t{ANY_SERVICE, ANY_INSTANCE}}) {
+        if (auto found = availability_.find(si); found != availability_.end()) {
+            reset_availability_states(found->second);
+        }
+    }
+}
+
 const std::deque<message_handler_t>& application_impl::find_handlers(service_t _service, instance_t _instance, method_t _method) const {
 
     // The (ordered!) sequence of queries to attempt
@@ -1260,8 +1340,8 @@ const std::deque<message_handler_t>& application_impl::find_handlers(service_t _
             to_members_key(ANY_SERVICE, ANY_INSTANCE, _method), to_members_key(ANY_SERVICE, ANY_INSTANCE, ANY_METHOD)};
 
     for (const auto query : queries) {
-        const auto& search = message_callbacks_.find(query);
-        if (search != message_callbacks_.end()) {
+        const auto& search = members_.find(query);
+        if (search != members_.end()) {
             return search->second;
         }
     }
@@ -1276,7 +1356,7 @@ void application_impl::on_message(std::shared_ptr<message>&& _message) {
     const method_t its_method = _message->get_method();
 
     {
-        std::scoped_lock its_lock{message_callbacks_mutex_};
+        std::scoped_lock its_lock{members_mutex_};
 
         const auto its_handlers = find_handlers(its_service, its_instance, its_method);
 
@@ -1415,32 +1495,31 @@ std::shared_ptr<application_impl::sync_handler> application_impl::get_next_handl
         // Check handler
         if (its_next_handler->handler_type_ == handler_type_e::SUBSCRIPTION && its_next_handler->client_id_ != ANY_CLIENT) {
             const auto its_key = its_next_handler->client_id_;
-            auto found = subscription_dispatch_order_.find(its_key);
-            if (found != subscription_dispatch_order_.end() && !found->second.empty() && found->second.front() != its_next_handler) {
+            auto found = subscription_handlers_.find(its_key);
+            if (found != subscription_handlers_.end() && !found->second.empty() && found->second.front() != its_next_handler) {
                 // A subscription handler for this client is already running.
                 found->second.push_back(its_next_handler);
                 its_next_handler = nullptr;
             } else {
-                subscription_dispatch_order_[its_key].push_back(its_next_handler);
+                subscription_handlers_[its_key].push_back(its_next_handler);
             }
         } else if (its_next_handler->handler_type_ == handler_type_e::AVAILABILITY) {
             const service_instance_t its_si_pair{its_next_handler->service_id_, its_next_handler->instance_id_};
 
-            auto found_si = availability_dispatch_order_.find(its_si_pair);
-            if (found_si != availability_dispatch_order_.end() && !found_si->second.empty()
-                && found_si->second.front() != its_next_handler) {
+            auto found_si = availability_handlers_.find(its_si_pair);
+            if (found_si != availability_handlers_.end() && !found_si->second.empty() && found_si->second.front() != its_next_handler) {
                 found_si->second.push_back(its_next_handler);
                 // There is a running availability handler for this service.
                 // Therefore, this one must wait...
                 its_next_handler = nullptr;
             } else {
-                availability_dispatch_order_[its_si_pair].push_back(its_next_handler);
+                availability_handlers_[its_si_pair].push_back(its_next_handler);
             }
         } else if (its_next_handler->handler_type_ == handler_type_e::MESSAGE) {
             const service_instance_t its_si_pair{its_next_handler->service_id_, its_next_handler->instance_id_};
 
-            auto found_si = availability_dispatch_order_.find(its_si_pair);
-            if (found_si != availability_dispatch_order_.end() && found_si->second.size() > 1) {
+            auto found_si = availability_handlers_.find(its_si_pair);
+            if (found_si != availability_handlers_.end() && found_si->second.size() > 1) {
                 // The message comes after the next availability handler
                 // Therefore, queue it to the last one
                 found_si->second.push_back(its_next_handler);
@@ -1456,8 +1535,8 @@ void application_impl::reschedule_availability_handler(const std::shared_ptr<syn
     if (_handler->handler_type_ == handler_type_e::AVAILABILITY) {
         const service_instance_t its_si_pair{_handler->service_id_, _handler->instance_id_};
 
-        auto found_si = availability_dispatch_order_.find(its_si_pair);
-        if (found_si != availability_dispatch_order_.end()) {
+        auto found_si = availability_handlers_.find(its_si_pair);
+        if (found_si != availability_handlers_.end()) {
             if (!found_si->second.empty() && found_si->second.front() == _handler) {
                 found_si->second.pop_front();
 
@@ -1466,7 +1545,7 @@ void application_impl::reschedule_availability_handler(const std::shared_ptr<syn
                 for (auto it = found_si->second.rbegin(); it != found_si->second.rend(); it++) {
                     handlers_.push_front(*it);
                 }
-                availability_dispatch_order_.erase(found_si);
+                availability_handlers_.erase(found_si);
             }
             return;
         }
@@ -1477,7 +1556,7 @@ void application_impl::reschedule_availability_handler(const std::shared_ptr<syn
 void application_impl::reschedule_subscription_handler(const std::shared_ptr<sync_handler>& _handler) {
     if (_handler->handler_type_ == handler_type_e::SUBSCRIPTION && _handler->client_id_ != ANY_CLIENT) {
         const auto its_key = _handler->client_id_;
-        if (auto const found = subscription_dispatch_order_.find(its_key); found != subscription_dispatch_order_.end()) {
+        if (auto const found = subscription_handlers_.find(its_key); found != subscription_handlers_.end()) {
             if (!found->second.empty() && found->second.front() == _handler) {
                 found->second.pop_front();
 
@@ -1485,7 +1564,7 @@ void application_impl::reschedule_subscription_handler(const std::shared_ptr<syn
                 for (auto it = found->second.rbegin(); it != found->second.rend(); ++it) {
                     handlers_.push_front(*it);
                 }
-                subscription_dispatch_order_.erase(found);
+                subscription_handlers_.erase(found);
             }
             return;
         }
@@ -1520,12 +1599,8 @@ void application_impl::invoke_handler(std::unique_lock<std::mutex>& _lock, std::
                         VSOMEIP_INFO << "Won't start new dispatcher thread as Client=" << hex4(get_client()) << " is shutting down";
                     }
                 } else {
-                    VSOMEIP_ERROR << "Maximum number of dispatchers exceeded. Application [" << hex4(get_client()) << ", '" << get_name()
-                                  << "'] handler " << its_sync_handler << " has been running longer than " << max_dispatch_time_
-                                  << "ms and no dispatcher thread is free. " << handlers_.size()
-                                  << " queued handler(s) are delayed until an application handler returns. "
-                                  << "Check the application for blocking calls in its callbacks. Configuration: max_dispatchers="
-                                  << (max_dispatchers_ - 1) << " (+1 main), max_dispatch_time=" << max_dispatch_time_ << "ms";
+                    VSOMEIP_ERROR << "Maximum number of dispatchers exceeded. Configuration: Max dispatchers: " << max_dispatchers_
+                                  << " Max dispatch time: " << max_dispatch_time_;
                 }
             }
         }
@@ -1612,23 +1687,23 @@ void application_impl::clear_all_handler() {
     }
 
     {
-        std::scoped_lock availability_lock{availability_callbacks_mutex_};
-        availability_callbacks_.clear();
+        std::scoped_lock availability_lock{availability_mutex_};
+        availability_.clear();
     }
 
     {
-        std::scoped_lock its_lock{subscription_callbacks_mutex_};
-        subscription_callbacks_.clear();
+        std::scoped_lock its_lock{subscription_mutex_};
+        subscription_.clear();
     }
 
     {
-        std::scoped_lock its_lock{message_callbacks_mutex_};
-        message_callbacks_.clear();
+        std::scoped_lock its_lock{members_mutex_};
+        members_.clear();
     }
     {
         std::scoped_lock its_lock{handlers_mutex_};
         handlers_.clear();
-        availability_dispatch_order_.clear();
+        availability_handlers_.clear();
     }
 }
 
@@ -1789,15 +1864,15 @@ void application_impl::register_async_subscription_handler(service_t _service, i
 
     const bool offered = routing_ && routing_->is_offered(_service, _instance);
 
-    std::scoped_lock<std::mutex> its_lock(subscription_callbacks_mutex_);
-    if (auto found = subscription_callbacks_.find({_service, _instance});
-        found != subscription_callbacks_.end() && found->second.find(_eventgroup) != found->second.end()) {
+    std::scoped_lock<std::mutex> its_lock(subscription_mutex_);
+    if (auto found = subscription_.find({_service, _instance});
+        found != subscription_.end() && found->second.find(_eventgroup) != found->second.end()) {
         warn_duplicate_registration("Async subscription handler", _service, _instance, _eventgroup);
     }
     if (offered) {
         warn_late_registration("Async subscription handler", _service, _instance, "offer");
     }
-    subscription_callbacks_[{_service, _instance}][_eventgroup] = std::make_pair(nullptr, _handler);
+    subscription_[{_service, _instance}][_eventgroup] = std::make_pair(nullptr, _handler);
 }
 
 void application_impl::register_sd_acceptance_handler(const sd_acceptance_handler_t& _handler) {
@@ -1982,9 +2057,9 @@ void application_impl::register_message_handler_ext(service_t _service, instance
 
     const auto key = to_members_key(_service, _instance, _method);
 
-    std::scoped_lock its_lock{message_callbacks_mutex_};
+    std::scoped_lock its_lock{members_mutex_};
     // If the handler is already registered and type is HRT_REPLACE, warn about duplicate registration.
-    if (message_callbacks_.find(key) != message_callbacks_.end() && _type == handler_registration_type_e::HRT_REPLACE) {
+    if (members_.find(key) != members_.end() && _type == handler_registration_type_e::HRT_REPLACE) {
         warn_duplicate_registration("Message handler", _service, _instance, _method);
     }
     // If the handler is being registered after the service has been offered, warn about late registration.
@@ -1994,13 +2069,13 @@ void application_impl::register_message_handler_ext(service_t _service, instance
 
     switch (_type) {
     case handler_registration_type_e::HRT_REPLACE:
-        message_callbacks_[key].clear();
+        members_[key].clear();
         [[gnu::fallthrough]];
     case handler_registration_type_e::HRT_APPEND:
-        message_callbacks_[key].push_back(_handler);
+        members_[key].push_back(_handler);
         break;
     case handler_registration_type_e::HRT_PREPEND:
-        message_callbacks_[key].push_front(_handler);
+        members_[key].push_front(_handler);
         break;
     default:;
     }

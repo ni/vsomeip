@@ -11,7 +11,6 @@
 
 #include <boost/asio/ip/address.hpp>
 #include <sys/types.h>
-#include <chrono>
 #include <cstdint>
 #include <string>
 #include <variant>
@@ -29,15 +28,9 @@ struct event_config {
     bool is_field_{false};
     bool is_reliable_{false};
 };
-struct eventgroup_multicast_config {
-    std::string address_;
-    port_t port_{};
-    uint8_t threshold_{};
-};
 struct eventgroup_config {
     vsomeip::eventgroup_t eventgroup_id_{};
     std::vector<vsomeip::event_t> event_ids_;
-    std::optional<eventgroup_multicast_config> multicast_;
 };
 struct reliable_port_config {
     port_t port_{};
@@ -105,15 +98,6 @@ struct service_discovery_config {
     // Unset -> omitted from the JSON, so vsomeip's own VSOMEIP_SD_DEFAULT_REPETITIONS_BASE_DELAY
     // applies; only set this when a test actually depends on the repetition-phase cadence.
     std::optional<uint32_t> repetitions_base_delay_;
-    // Unset -> omitted from the JSON, so vsomeip's own VSOMEIP_SD_DEFAULT_CYCLIC_OFFER_DELAY (1000ms)
-    // applies. It is also the cadence at which a peer renews its subscriptions to this ECU, so
-    // shortening it lets a test work with a short subscription ttl. Set this to something large when
-    // a test needs a FindService reply to reliably go out unicast rather than racing
-    // send_uni_or_multicast_offerservice()'s main_phase_timer_ check
-    // (last_offer_shorter_half_offer_delay_ago(), service_discovery_impl.cpp) into a multicast reply.
-    // vsomeip's own config parsing/usage (configuration_impl.cpp, service_discovery_impl.cpp) treats
-    // the raw JSON number as milliseconds with no other unit conversion -- matching that here.
-    std::optional<std::chrono::milliseconds> cyclic_offer_delay_;
 };
 
 struct security_credentials {
@@ -143,10 +127,6 @@ struct ecu_config {
     ecu_config& add_interface(std::vector<interface> offered, vsomeip::port_t base_port = 30501);
 
     ecu_config& with_initial_delay(uint32_t min, uint32_t max);
-
-    /// Delivers eventgroup @p _eventgroup of the offered @p _si via multicast.
-    ecu_config& with_eventgroup_multicast(service_instance _si, vsomeip::eventgroup_t _eventgroup, std::string _address, port_t _port,
-                                          uint8_t _threshold = 1);
 
     /// Adds an "acceptances" entry, i.e. the SD acceptance rules of one remote device.
     ecu_config& add_acceptance(acceptance_config rule);

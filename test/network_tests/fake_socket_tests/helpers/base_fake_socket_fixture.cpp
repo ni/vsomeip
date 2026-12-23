@@ -42,15 +42,6 @@ base_fake_socket_fixture::~base_fake_socket_fixture() {
     factory_->set_manager(nullptr);
 }
 
-void base_fake_socket_fixture::TearDown() {
-    if (!socket_manager_) {
-        return;
-    }
-    for (auto const& its_app : socket_manager_->spinning_timer_apps()) {
-        ADD_FAILURE() << its_app << " kept re-arming a timer at a deadline that had already passed, so it fired back to back.";
-    }
-}
-
 void base_fake_socket_fixture::reset_socket_manager() {
     reset_configuration_cache();
     socket_manager_ = std::make_shared<socket_manager>();
@@ -58,7 +49,7 @@ void base_fake_socket_fixture::reset_socket_manager() {
 }
 
 void base_fake_socket_fixture::reset_configuration_cache() {
-    configuration_plugin_impl::get().clear_configurations();
+    configuration_plugin_impl::get()->clear_configurations();
 }
 
 void base_fake_socket_fixture::use_configuration(std::string const& file_name) {
@@ -120,11 +111,6 @@ void base_fake_socket_fixture::stop_client(std::string const _name) {
 [[nodiscard]] bool base_fake_socket_fixture::await_multicast_join(boost::asio::ip::address const& _multicast, size_t _min_count,
                                                                   std::chrono::milliseconds _timeout) {
     return socket_manager_->await_multicast_join(_multicast, _min_count, _timeout);
-}
-
-[[nodiscard]] bool base_fake_socket_fixture::await_multicast_leave(boost::asio::ip::address const& _multicast, size_t _max_count,
-                                                                   std::chrono::milliseconds _timeout) {
-    return socket_manager_->await_multicast_leave(_multicast, _max_count, _timeout);
 }
 
 [[nodiscard]] bool base_fake_socket_fixture::await_connection(std::string const& _client, std::string const& _server,

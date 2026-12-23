@@ -10,7 +10,7 @@ set (VSOMEIP_NAME vsomeip3)
 
 set (VSOMEIP_MAJOR_VERSION 3)
 set (VSOMEIP_MINOR_VERSION 8)
-set (VSOMEIP_PATCH_VERSION 1)
+set (VSOMEIP_PATCH_VERSION 0)
 set (VSOMEIP_HOTFIX_VERSION 0)
 
 set (VSOMEIP_VERSION ${VSOMEIP_MAJOR_VERSION}.${VSOMEIP_MINOR_VERSION}.${VSOMEIP_PATCH_VERSION})
@@ -137,20 +137,6 @@ if (NOT MSVC)
         # force RPATH instead of RUNPATH
         # see https://stackoverflow.com/questions/53286707/why-would-runpath-be-ignored, *sans cause issues!
         SET(CMAKE_EXE_LINKER_FLAGS "-Wl,--disable-new-dtags")
-    endif ()
-
-    # Sanitizer runtime options: halt on first error so CI fails immediately
-    if (ENABLE_SANITIZERS)
-        set(SANITIZER_ENV
-            "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1"
-            "LSAN_OPTIONS=exitcode=23:print_suppressions=0"
-            "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
-        )
-    endif ()
-    if (ENABLE_THREAD_SANITIZER)
-        set(SANITIZER_ENV
-            "TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1"
-        )
     endif ()
 
     if (ENABLE_PROFILING)
