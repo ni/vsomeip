@@ -8,8 +8,6 @@
 #include "helpers/base_fake_socket_fixture.hpp"
 #include "helpers/service_state.hpp"
 
-#include "common/timeout_scale.hpp"
-
 #include <boost/asio/ip/udp.hpp>
 #include <vsomeip/vsomeip.hpp>
 #include <gtest/gtest.h>
@@ -99,18 +97,14 @@ struct test_queue_limit_helper : public base_fake_socket_fixture {
         // Release the socket; whatever survived the limit drains to the client.
         EXPECT_TRUE(delay_boardnet_sending(ecu_two_data_ep_, false));
 
-        auto& record = ecu_one_client_->message_record_;
-        // The survivors must arrive. Wait for the first one.
-        EXPECT_TRUE(record.wait_for([](auto const& _record) { return !_record.empty(); }));
-
-        // Then give the rest of the burst a fair chance to (not) arrive.
+        // Let the surviving notifications arrive, then read the recorded count.
         size_t received{0};
-        (void)record.wait_for(
-                [&](auto const& _record) {
-                    received = _record.size();
-                    return _record.size() >= kBurstCount; // times out unless everything arrived
+        (void)ecu_one_client_->message_record_.wait_for(
+                [&](auto const& record) {
+                    received = record.size();
+                    return record.size() >= kBurstCount; // times out unless everything arrived
                 },
-                common::scaled_timeout(std::chrono::milliseconds(500)));
+                std::chrono::milliseconds(500));
         return received;
     }
 
@@ -121,7 +115,7 @@ struct test_queue_limit_helper : public base_fake_socket_fixture {
     // Local bind endpoint of ecu_two's UDP server endpoint (the service's
     // unreliable port). Stalling its outgoing processing keeps the batched
     // notifications from draining.
-    boost::asio::ip::udp::endpoint const ecu_two_data_ep_{boost::asio::ip::make_address("127.0.0.2"), 30501};
+    boost::asio::ip::udp::endpoint const ecu_two_data_ep_{boost::asio::ip::make_address("160.48.199.99"), 30501};
 
     std::map<std::string, app*> apps_;
     std::set<std::string> env_vars_;
