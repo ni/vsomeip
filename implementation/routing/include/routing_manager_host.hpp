@@ -30,6 +30,7 @@ public:
     virtual client_t get_client() const = 0;
     virtual void set_client(const client_t& _client) = 0;
     virtual session_t get_session(bool _is_request) = 0;
+    virtual void set_session(session_t _session) = 0;
 
     virtual vsomeip_sec_client_t get_sec_client() const = 0;
     // Returns only the immutable uid of the sec-client, avoiding a copy of the concurrently-mutated port field.
@@ -42,7 +43,6 @@ public:
 
     virtual void on_availability(service_t _service, instance_t _instance, availability_state_e _state,
                                  major_version_t _major = DEFAULT_MAJOR, minor_version_t _minor = DEFAULT_MINOR) = 0;
-    virtual void reset_availability_state(service_t _service, instance_t _instance, major_version_t _major, minor_version_t _minor) = 0;
     virtual void on_state(state_type_e _state) = 0;
     virtual void on_message(std::shared_ptr<message>&& _message) = 0;
     virtual void on_subscription(service_t _service, instance_t _instance, eventgroup_t _eventgroup, client_t _client,

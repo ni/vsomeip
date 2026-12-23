@@ -3,6 +3,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+#include "vsomeip/defines.hpp"
+#include "vsomeip/primitive_types.hpp"
 #include <iomanip>
 #include <thread>
 #include <vector>
@@ -81,11 +83,6 @@ void udp_server_endpoint_impl::init_unlocked(const endpoint_type& _local, boost:
         unicast_socket_.reset();
     }
 
-    // reset sending flag for all targets
-    for (auto& [client, endpoint_type] : targets_) {
-        endpoint_type.is_sending_ = false;
-    }
-
     auto socket_factory = abstract_socket_factory::get();
     unicast_socket_ = socket_factory->create_udp_socket(io_);
     if (!unicast_socket_) {
@@ -152,21 +149,15 @@ void udp_server_endpoint_impl::init_unlocked(const endpoint_type& _local, boost:
         }
     }
 
-    boost::asio::socket_base::broadcast option(true);
-    unicast_socket_->set_option(option, _error);
-    if (_error) {
-        VSOMEIP_ERROR_P << instance_name_ << "Failed to configure broadcast option, " << _error.message();
-        unicast_socket_.reset();
-        return;
-    }
-
     const int its_udp_recv_buffer_size = configuration_->get_udp_receive_buffer_size();
-    unicast_socket_->set_option(boost::asio::socket_base::receive_buffer_size(static_cast<int>(its_udp_recv_buffer_size)), _error);
+    if (its_udp_recv_buffer_size > 0) {
+        unicast_socket_->set_option(boost::asio::socket_base::receive_buffer_size(static_cast<int>(its_udp_recv_buffer_size)), _error);
 
-    if (_error) {
-        VSOMEIP_ERROR_P << instance_name_ << "Failed to configure receive buffer size, " << _error.message();
-        // Non-fatal error
-        _error.clear();
+        if (_error) {
+            VSOMEIP_ERROR_P << instance_name_ << "Failed to configure receive buffer size, " << _error.message();
+            // Non-fatal error
+            _error.clear();
+        }
     }
 
     boost::asio::socket_base::receive_buffer_size its_option;
@@ -178,13 +169,23 @@ void udp_server_endpoint_impl::init_unlocked(const endpoint_type& _local, boost:
     if (its_option.value() < 0 || its_option.value() < its_udp_recv_buffer_size) {
         unicast_socket_->set_option(udp_receive_buffer_force{its_udp_recv_buffer_size}, _error);
         if (_error) {
-            VSOMEIP_INFO_P << instance_name_ << "Failed to force receive buffer size " << its_udp_recv_buffer_size << ", "
-                           << _error.message();
+            VSOMEIP_ERROR_P << instance_name_ << "Failed to force receive buffer size " << its_udp_recv_buffer_size << ", "
+                            << _error.message();
             // Non-fatal error
             _error.clear();
         }
+
+        unicast_socket_->get_option(its_option, _error);
     }
 #endif
+
+    if (_error) {
+        VSOMEIP_ERROR_P << instance_name_ << "Could not getsockopt(SO_RCVBUFF) due to error " << _error.message();
+        unicast_socket_.reset();
+        return;
+    }
+
+    VSOMEIP_INFO_P << instance_name_ << "SO_RCVBUF is: " << its_option.value();
 
     if (local_ != _local) {
         instance_name_ += _local.address().to_string();
@@ -221,9 +222,15 @@ void udp_server_endpoint_impl::restart(bool _force) {
 
     VSOMEIP_INFO_P << instance_name_ << "lifecycle_idx=" << lifecycle_idx_.load();
 
-    std::scoped_lock its_lock(sync_);
+    // `mutex_` guards the targets whose sending flags are reset below, `sync_` the socket;
+    std::scoped_lock its_lock(mutex_, sync_);
 
     stop_unlocked();
+
+    // reset sending flag for all targets
+    for (auto& [its_target, its_data] : targets_) {
+        its_data.is_sending_ = false;
+    }
 
     boost::system::error_code its_error;
     init_unlocked(local_, its_error);
@@ -313,8 +320,9 @@ void udp_server_endpoint_impl::receive_unicast_unlocked(std::shared_ptr<message_
                     }
 
                     if (!repeat) {
-                        VSOMEIP_WARNING_P << self->instance_name_ << "Stop unicast data handler, lifecycle_idx=" << lifecycle_idx << " vs "
-                                          << self->lifecycle_idx_.load() << ", " << _error.message() << ", stopped=" << self->is_stopped_;
+                        VSOMEIP_WARNING << VSOMEIP_LOG_PREFIX << "::receive_unicast_unlocked: " << self->instance_name_
+                                        << "Stop unicast data handler, lifecycle_idx=" << lifecycle_idx << " vs "
+                                        << self->lifecycle_idx_.load() << ", " << _error.message() << ", stopped=" << self->is_stopped_;
                     }
                 });
     } else {
@@ -356,10 +364,10 @@ void udp_server_endpoint_impl::receive_multicast_unlocked(std::shared_ptr<messag
                     }
 
                     if (!repeat) {
-                        VSOMEIP_WARNING_P << self->instance_name_
-                                          << "Stop multicast data handler, multicast_lifecycle_idx=" << lifecycle_idx << " vs "
-                                          << self->multicast_lifecycle_idx_.load() << ", " << _error.message()
-                                          << ", stopped=" << self->is_stopped_;
+                        VSOMEIP_WARNING << VSOMEIP_LOG_PREFIX << "::receive_multicast_unlocked: " << self->instance_name_
+                                        << "Stop multicast data handler, multicast_lifecycle_idx=" << lifecycle_idx << " vs "
+                                        << self->multicast_lifecycle_idx_.load() << ", " << _error.message()
+                                        << ", stopped=" << self->is_stopped_;
                     }
                 });
     } else {
@@ -702,7 +710,8 @@ void udp_server_endpoint_impl::on_message_received_unlocked(const boost::system:
                     }
                     if (tp::tp::tp_flag_is_set(_buffer[i + VSOMEIP_MESSAGE_TYPE_POS])) {
                         const method_t its_method = bithelper::read_uint16_be(&_buffer[i + VSOMEIP_METHOD_POS_MIN]);
-                        instance_t its_instance = this->get_instance(its_service);
+                        const major_version_t its_major = _buffer[i + VSOMEIP_INTERFACE_VERSION_POS];
+                        instance_t its_instance = this->get_instance(its_service, its_major);
 
                         // NOTE: ANY_INSTANCE => we do not know/want this service
                         // `on_message` would also drop it, we do it already to avoid (somewhat expensive) TP logic
@@ -860,7 +869,9 @@ void udp_server_endpoint_impl::set_multicast_option_unlocked(const boost::asio::
 
     if (_is_join) {
         // If the multicast socket does not yet exist, create it.
+        bool created_socket = false;
         if (!multicast_socket_) {
+            created_socket = true;
             // All previous successful join operations shall be ignored
             // because we will recreate the socket.
             join_status_.clear();
@@ -889,66 +900,26 @@ void udp_server_endpoint_impl::set_multicast_option_unlocked(const boost::asio::
                 return;
             }
 
-#ifdef _WIN32
-            const char* its_pktinfo_option("0001");
-            ::setsockopt(multicast_socket_->native_handle(), (is_v4_ ? IPPROTO_IP : IPPROTO_IPV6), (is_v4_ ? IP_PKTINFO : IPV6_PKTINFO),
-                         its_pktinfo_option, sizeof(its_pktinfo_option));
-#else
-            boost::system::error_code its_pktinfo_error{};
-            if (is_v4_) {
-                multicast_socket_->set_option(udp_packet_info_ip4{}, its_pktinfo_error);
-            } else {
-                multicast_socket_->set_option(udp_packet_info_ip6{}, its_pktinfo_error);
-            }
-            if (its_pktinfo_error) {
-                VSOMEIP_ERROR_P << instance_name_ << "Failed setting the packet_info option: " << its_pktinfo_error.message();
-            }
-#endif
+            const endpoint_type its_multicast_local = is_v4_ ? endpoint_type(boost::asio::ip::address_v4::any(), local_.port())
+                                                             : endpoint_type(boost::asio::ip::address_v6::any(), local_.port());
 
-            if (!multicast_local_) {
-                if (is_v4_) {
-                    multicast_local_ = std::make_unique<endpoint_type>(boost::asio::ip::address_v4::any(), local_.port());
-                } else { // is_v6
-                    multicast_local_ = std::make_unique<endpoint_type>(boost::asio::ip::address_v6::any(), local_.port());
-                }
-            }
-
-            multicast_socket_->bind(*multicast_local_, _error);
+            multicast_socket_->bind(its_multicast_local, _error);
             if (_error) {
-                VSOMEIP_ERROR_P << instance_name_ << "Failed to bind, " << _error.message();
+                VSOMEIP_ERROR_P << instance_name_ << "Failed to bind to " << its_multicast_local << ", " << _error.message();
                 multicast_socket_.reset();
                 return;
             }
 
-            // TODO(): Check why changing the receive buffer size? By default it is 256KiB.
-            //         In addition, it prevents Linux from doing some optimizations.
             const int its_udp_recv_buffer_size = configuration_->get_udp_receive_buffer_size();
-
-            multicast_socket_->set_option(boost::asio::socket_base::receive_buffer_size(its_udp_recv_buffer_size), _error);
-            if (_error) {
-                VSOMEIP_ERROR_P << instance_name_ << "Failed to configure received buffer size, " << _error.message();
-                // Non-fatal error
-                _error.clear();
+            if (its_udp_recv_buffer_size > 0) {
+                multicast_socket_->set_option(boost::asio::socket_base::receive_buffer_size(its_udp_recv_buffer_size), _error);
+                if (_error) {
+                    VSOMEIP_ERROR_P << instance_name_ << "Failed to configure received buffer size, " << _error.message();
+                    // Non-fatal error
+                    _error.clear();
+                }
             }
-#ifndef _WIN32
-            struct timeval timeout;
 
-            timeout.tv_sec = VSOMEIP_SETSOCKOPT_TIMEOUT_US / 1'000'000;
-            timeout.tv_usec = VSOMEIP_SETSOCKOPT_TIMEOUT_US % 1'000'000;
-
-            multicast_socket_->set_option(udp_receive_timeout{timeout}, _error);
-            if (_error) {
-                VSOMEIP_ERROR_P << instance_name_ << "Failed to configure SO_RCVTIMEO, " << _error.message();
-                // Non-fatal error
-                _error.clear();
-            }
-            multicast_socket_->set_option(udp_send_timeout{timeout}, _error);
-            if (_error) {
-                VSOMEIP_ERROR_P << instance_name_ << "Failed to configure SO_SNDTIMEO, " << _error.message();
-                // Non-fatal error
-                _error.clear();
-            }
-#endif
             boost::asio::socket_base::receive_buffer_size its_option;
             multicast_socket_->get_option(its_option, _error);
             if (_error) {
@@ -959,19 +930,22 @@ void udp_server_endpoint_impl::set_multicast_option_unlocked(const boost::asio::
 #if defined(__linux__)
             // If regular setting of the buffer size did not work, try to force
             // (requires CAP_NET_ADMIN to be successful)
-            if (its_option.value() < 0 || its_option.value() < its_udp_recv_buffer_size) {
+            if (its_udp_recv_buffer_size && (its_option.value() < 0 || its_option.value() < its_udp_recv_buffer_size)) {
                 multicast_socket_->set_option(udp_receive_buffer_force{its_udp_recv_buffer_size}, _error);
                 if (_error) {
-                    VSOMEIP_INFO_P << instance_name_ << "Failed to force received buffer size, " << _error.message();
+                    VSOMEIP_ERROR_P << instance_name_ << "Failed to force received buffer size, " << _error.message();
                     // Non-fatal error
                     _error.clear();
                 }
+
+                multicast_socket_->get_option(its_option, _error);
+                if (_error) {
+                    VSOMEIP_ERROR_P << instance_name_ << "Failed to get received buffer size, " << _error.message();
+                    multicast_socket_.reset();
+                    return;
+                }
             }
 #endif
-
-            VSOMEIP_INFO_P << instance_name_ << "Start multicast data handler, lifecycle_idx=" << lifecycle_idx_.load() << ", "
-                           << multicast_socket_.get();
-            receive_multicast_unlocked(nullptr, nullptr);
         }
 
         if (is_v4_ != _address.is_v4()) {
@@ -1015,6 +989,13 @@ void udp_server_endpoint_impl::set_multicast_option_unlocked(const boost::asio::
             // time to clean the previous memberships (see  https://stackoverflow.com/questions/45442416).
             // The caller is responsible for retrying. See join_multicast_with_retry().
         }
+
+        if (created_socket) {
+            VSOMEIP_INFO_P << instance_name_ << "Start multicast data handler, lifecycle_idx=" << lifecycle_idx_.load() << ", "
+                           << multicast_socket_.get();
+            receive_multicast_unlocked(nullptr, nullptr);
+        }
+
     } else {
         join_status_.erase(_address);
 

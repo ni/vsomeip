@@ -109,13 +109,12 @@ char const* to_string(vsomeip_v3::sd::entry_type_e _id, ttl_t _ttl) {
 }
 std::string to_string(vsomeip_v3::protocol::service_data const& service) {
     std::stringstream s;
-    s << "[" << hex4(service.key_.service_) << "." << hex4(service.key_.instance_) << ":" << static_cast<int>(service.key_.major_) << "."
-      << service.minor_version_ << "]";
+    s << "[" << service.key_ << "." << service.minor_version_ << "]";
     return s.str();
 }
 std::string to_string(vsomeip_v3::protocol::service_key const& key) {
     std::stringstream s;
-    s << "[" << hex4(key.service_) << "." << hex4(key.instance_) << ":" << static_cast<int>(key.major_) << "]";
+    s << "[" << key << "]";
     return s.str();
 }
 std::string to_string(vsomeip_v3::protocol::register_event_data const& e) {
@@ -168,6 +167,16 @@ std::string to_string(vsomeip_v3::protocol::routing_info_command_data const& c) 
 std::string to_string(command_message const& c) {
     std::stringstream s;
     s << c;
+    return s.str();
+}
+std::string to_string(vsomeip_v3::protocol::update_security_policy_data const& u) {
+    std::stringstream s;
+    s << "{ update_id: " << u.update_id_ << ", policy: " << to_string(u.policy_) << " }";
+    return s.str();
+}
+std::string to_string(vsomeip_v3::protocol::assign_client_ack_data const& a) {
+    std::stringstream s;
+    s << "{ assigned: " << hex4(a.assigned_) << ", policies: " << to_string(a.policies_) << " }";
     return s.str();
 }
 
