@@ -22,6 +22,7 @@
 #include "../../../../implementation/service_discovery/include/deserializer.hpp"
 #include "../../../../implementation/service_discovery/include/eventgroupentry_impl.hpp"
 #include "../../../../implementation/service_discovery/include/ipv4_option_impl.hpp"
+#include "../../../../implementation/service_discovery/include/selective_option_impl.hpp"
 #include "../../../../implementation/service_discovery/include/serviceentry_impl.hpp"
 #include "../../../../implementation/utility/include/utility.hpp"
 
@@ -97,24 +98,40 @@ namespace vsomeip_v3::testing {
     return sd_message;
 }
 
-std::vector<unsigned char> construct_subscription(event_ids const& _subscription, boost::asio::ip::address _address, uint16_t _port) {
-    std::shared_ptr<vsomeip_v3::sd::entry_impl> entry_;
-    std::vector<std::shared_ptr<vsomeip_v3::sd::option_impl>> options_;
-    auto its_entry = std::make_shared<vsomeip_v3::sd::eventgroupentry_impl>();
-    its_entry->set_type(vsomeip_v3::sd::entry_type_e::SUBSCRIBE_EVENTGROUP);
-    its_entry->set_service(_subscription.si_.service_);
-    its_entry->set_instance(_subscription.si_.instance_);
-    its_entry->set_eventgroup(_subscription.eventgroup_id_);
-    its_entry->set_counter(0);
-    its_entry->set_major_version(0);
-    its_entry->set_ttl(0x03);
-    entry_ = its_entry;
+std::vector<unsigned char> construct_subscription(event_ids const& _subscription, boost::asio::ip::address _address, uint16_t _port,
+                                                  subscription_options const& _options) {
+    return construct_subscription(std::vector<event_ids>{_subscription}, _address, _port, _options);
+}
 
-    auto its_option = std::make_shared<vsomeip_v3::sd::ipv4_option_impl>(_address, _port, false);
-    options_.push_back(its_option);
-
+std::vector<unsigned char> construct_subscription(std::vector<event_ids> const& _subscriptions, boost::asio::ip::address _address,
+                                                  uint16_t _port, subscription_options const& _options) {
     auto its_current_message = std::make_shared<vsomeip_v3::sd::message_impl>();
-    its_current_message->add_entry_data(entry_, options_);
+
+    for (auto const& its_subscription : _subscriptions) {
+        auto its_entry = std::make_shared<vsomeip_v3::sd::eventgroupentry_impl>();
+        its_entry->set_type(vsomeip_v3::sd::entry_type_e::SUBSCRIBE_EVENTGROUP);
+        its_entry->set_service(its_subscription.si_.service_);
+        its_entry->set_instance(its_subscription.si_.instance_);
+        its_entry->set_eventgroup(its_subscription.eventgroup_id_);
+        its_entry->set_major_version(_options.major_.value_or(its_subscription.si_.major_));
+        its_entry->set_ttl(_options.ttl_);
+
+        std::vector<std::shared_ptr<vsomeip_v3::sd::option_impl>> options_{std::make_shared<vsomeip_v3::sd::ipv4_option_impl>(
+                _address, _port, its_subscription.reliability_ == vsomeip::reliability_type_e::RT_RELIABLE)};
+
+        if (!_options.selective_clients_.empty()) {
+            auto its_selective_option = std::make_shared<vsomeip_v3::sd::selective_option_impl>();
+            its_selective_option->set_clients(_options.selective_clients_);
+            options_.push_back(its_selective_option);
+        }
+
+        its_current_message->add_entry_data(std::static_pointer_cast<vsomeip_v3::sd::entry_impl>(its_entry), options_);
+    }
+
+    if (_options.session_) {
+        its_current_message->set_session(*_options.session_);
+    }
+    its_current_message->set_reboot_flag(_options.reboot_flag_);
 
     vsomeip_v3::serializer serializer{VSOMEIP_DEFAULT_BUFFER_SHRINK_THRESHOLD};
     serializer.serialize(its_current_message.get());
@@ -129,8 +146,8 @@ std::vector<unsigned char> construct_offer(event_ids const& _offer, boost::asio:
 
     its_entry->set_service(_offer.si_.service_);
     its_entry->set_instance(_offer.si_.instance_);
-    its_entry->set_major_version(0);
-    its_entry->set_minor_version(0);
+    its_entry->set_major_version(_offer.si_.major_);
+    its_entry->set_minor_version(_offer.si_.minor_);
     its_entry->set_ttl(0x03);
     entry_ = its_entry;
 
@@ -155,7 +172,7 @@ std::ostream& operator<<(std::ostream& _out, someip_message const& _m) {
              << ", is_initial: " << std::boolalpha << _m.msg_->is_initial() << ", payload: " << to_string(*(_m.msg_->get_payload())) << "}";
     } else if (_m.sd_) {
 
-        _out << "sd-message: { entries: " << to_string(_m.sd_->get_entries()) << "}";
+        _out << "sd-message: { session: " << _m.sd_->get_session() << ", entries: " << to_string(_m.sd_->get_entries()) << "}";
 
     } else {
         _out << "ERROR, no valid message";

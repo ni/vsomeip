@@ -17,7 +17,6 @@ target_link_libraries(
     ${PROJECT_NAME}
     gtest
     ${VSOMEIP_NAME}-test
-    ${VSOMEIP_NAME}-cfg-test
     ${Boost_LIBRARIES}
     vsomeip_utilities
 )

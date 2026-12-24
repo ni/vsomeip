@@ -110,6 +110,13 @@ public:
     void offer_field(service_instance _si, event_spec const& _ei);
 
     /**
+     * Forwards the request to the vsomeip::application::offer() with ET_SELECTIVE_EVENT, i.e. the
+     * event is notified per subscriber with vsomeip::application::notify_one (@see send_event_one).
+     * An eventgroup only counts as selective while it holds exactly one event.
+     */
+    void offer_selective(service_instance _si, event_spec const& _ei);
+
+    /**
      * Forwards the request to the vsomeip::application::stop_offer_service()
      */
     void stop_offer(service_instance const& _si);
@@ -150,6 +157,26 @@ public:
      * Forwards the request to the vsomeip::application::update_security_policy_configuration()
      */
     void update_security_policy_configuration(uid_t _uid, gid_t _gid);
+
+    /**
+     * Forwards the request to vsomeip::application::request_event() only, without subscribing.
+     * Lets a test drive request_event() and request_service() in either order.
+     */
+    void request_event(event_ids const& _ei, vsomeip::event_type_e _et = vsomeip::event_type_e::ET_EVENT);
+
+    /**
+     * Grants uid/gid permission to offer _si: routing_manager_stub::get_requester_policies() will
+     * then match it against any uid/gid already allowed to request _si (@see allow_requesting) and
+     * cache the result, to be handed to uid/gid the next time it registers
+     * (routing_manager_stub::on_register_application -> bundled into the ASSIGN_CLIENT_ACK).
+     */
+    void allow_offering(uid_t _uid, gid_t _gid, service_instance const& _si);
+
+    /**
+     * Grants uid/gid permission to request _si. Must be configured before the matching
+     * @see allow_offering call for the requester policy to be computed.
+     */
+    void allow_requesting(uid_t _uid, gid_t _gid, service_instance const& _si);
 
     /**
      * 1. registers a subscription handler to record subscription events with @see
@@ -225,9 +252,28 @@ public:
     void register_group_subscription_handler(event_ids const& _ei, subscription_handler_ext_t const& _handler);
 
     /*
+     * registers the sec_client-aware subscription handler with the application
+     */
+    void register_group_subscription_handler_sec(event_ids const& _ei, subscription_handler_sec_t const& _handler);
+
+    /*
      * unregisters the subscription handler with the application
      */
     void unregister_group_subscription_handler(event_ids const& _ei);
+
+    /**
+     * 1. calls vsomeip::application::unsubscribe()
+     * 2. unregister subscription handler
+     * 3. calls vsomeip::application::release_event()
+     */
+    void unsubscribe(event_ids const& _ei);
+
+    /**
+     * 1. calls vsomeip::application::unsubscribe(), with only the event group
+     * 2. unregister subscription handler
+     * 3. calls vsomeip::application::release_event()
+     */
+    void unsubscribe_eventgroup(event_ids const& _ei);
 
     /**
      * registers a message handler that will
@@ -239,9 +285,19 @@ public:
     void answer_request(request const& _r, std::function<std::vector<unsigned char>()> _payload_creator);
 
     /**
+     * Same as @see answer_request, but the response carries the payload of the received request.
+     */
+    void echo_requests(request const& _r);
+
+    /**
      * Forwards the event payload to the vsomeip::application::notify()
      */
-    void send_event(event_ids const& _ei, std::vector<unsigned char> const& _payload);
+    void send_event(event_ids const& _ei, std::vector<unsigned char> const& _payload, bool _force = false);
+
+    /**
+     * Forwards the event payload to the vsomeip::application::notify_one()
+     */
+    void send_event_one(event_ids const& _ei, std::vector<unsigned char> const& _payload, client_t _client, bool _force = false);
 
     /**
      * Wait for message (payloads!) to reach given state
@@ -269,6 +325,13 @@ public:
      * Sets the routing state of the application
      */
     void set_routing_state(vsomeip::routing_state_e _state);
+
+    template<class... Args>
+    void set_sd_acceptance_required(Args... args) {
+        app_->set_sd_acceptance_required(std::forward<Args>(args)...);
+    }
+
+    void register_sd_acceptance_handler(sd_acceptance_handler_t const& _handler);
 
     /**
      * After app::start() has been called this helper can be used to await the registration

@@ -30,13 +30,11 @@
             }
         }
     ],
+    "udp-receive-buffer-size":"212992",
     "max-payload-size-reliable":"614400",
     "routing":"big_payload_test_client",
     "service-discovery":
     {
-        "enable":"true",
-        "multicast":"224.244.224.245",
-        "port":"30490",
-        "protocol":"udp"
+        "enable":"true"
     }
 }

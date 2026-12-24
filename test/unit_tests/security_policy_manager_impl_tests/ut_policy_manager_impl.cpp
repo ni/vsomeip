@@ -838,111 +838,6 @@ TEST(security_policy_manager_test, is_offer_allowed) {
     ASSERT_FALSE(its_policy_manager->is_offer_allowed(&its_client_struct_default, offer_service_number, offer_instance_number));
 }
 
-TEST(security_policy_manager_test, store_sec_client_to_client_mapping_and_get_sec_client_to_clients_mapping) {
-    // Test pointer.
-    std::unique_ptr<vsomeip_v3::policy_manager_impl> its_policy_manager(new vsomeip_v3::policy_manager_impl());
-
-    // Test Structure.
-    vsomeip_sec_client_t its_client_struct;
-
-    its_client_struct.user = uid;
-    its_client_struct.group = gid;
-    its_client_struct.port = VSOMEIP_SEC_PORT_UNUSED;
-    its_client_struct.host = 0;
-
-    std::set<vsomeip_v3::client_t> client_set;
-
-    // Test method, expect false since sec client is null.
-    ASSERT_FALSE(its_policy_manager->get_sec_client_to_clients_mapping(nullptr, client_set));
-
-    // Set client structure port to different than 0.
-    its_client_struct.port = 1;
-    // Test method expect false since port != 0.
-    ASSERT_FALSE(its_policy_manager->get_sec_client_to_clients_mapping(&its_client_struct, client_set));
-    // reset port to 0
-    its_client_struct.port = VSOMEIP_SEC_PORT_UNUSED;
-
-    // Test method, correct call but expect false since we have yet to add a client to the mapping.
-    ASSERT_FALSE(its_policy_manager->get_sec_client_to_clients_mapping(&its_client_struct, client_set));
-
-    // Test method, add a client to the client mapping.
-    its_policy_manager->store_sec_client_to_client_mapping(&its_client_struct, client_number);
-
-    // Test method, expect true since the client was added to the mapping.
-    ASSERT_TRUE(its_policy_manager->get_sec_client_to_clients_mapping(&its_client_struct, client_set));
-}
-
-TEST(security_policy_manager_test, store_client_to_sec_client_mapping) {
-    // Test pointer.
-    std::unique_ptr<vsomeip_v3::policy_manager_impl> its_policy_manager(new vsomeip_v3::policy_manager_impl());
-
-    // Test Structure.
-    vsomeip_sec_client_t its_client_struct;
-
-    its_client_struct.user = uid;
-    its_client_struct.group = gid;
-    its_client_struct.port = VSOMEIP_SEC_PORT_UNUSED;
-    its_client_struct.host = 0;
-
-    // Test method, expect false since sec client is null.
-    ASSERT_FALSE(its_policy_manager->store_client_to_sec_client_mapping(client_number, nullptr));
-
-    // Set client structure port to different than 0.
-    its_client_struct.port = 1;
-    // Test method expect false since port != 0.
-    ASSERT_FALSE(its_policy_manager->store_client_to_sec_client_mapping(client_number, &its_client_struct));
-    // reset port to 0
-    its_client_struct.port = VSOMEIP_SEC_PORT_UNUSED;
-
-    // Test method, expect true as we are adding a client.
-    ASSERT_TRUE(its_policy_manager->store_client_to_sec_client_mapping(client_number, &its_client_struct));
-}
-
-TEST(security_policy_manager_test, get_client_to_sec_client_mapping) {
-    // Test pointer.
-    std::unique_ptr<vsomeip_v3::policy_manager_impl> its_policy_manager(new vsomeip_v3::policy_manager_impl());
-
-    // Test Structure.
-    vsomeip_sec_client_t its_client_struct;
-
-    its_client_struct.user = uid;
-    its_client_struct.group = gid;
-    its_client_struct.port = VSOMEIP_SEC_PORT_UNUSED;
-    its_client_struct.host = 0;
-
-    // Test method, expect false since we have yet to store a client.
-    ASSERT_FALSE(its_policy_manager->get_client_to_sec_client_mapping(client_number, its_client_struct));
-
-    // store a client to client mapping.
-    ASSERT_TRUE(its_policy_manager->store_client_to_sec_client_mapping(client_number, &its_client_struct));
-
-    // Test method, expect true since we stored the client previously.
-    ASSERT_TRUE(its_policy_manager->get_client_to_sec_client_mapping(client_number, its_client_struct));
-}
-
-TEST(security_policy_manager_test, remove_client_to_sec_client_mapping) {
-    // Test pointer.
-    std::unique_ptr<vsomeip_v3::policy_manager_impl> its_policy_manager(new vsomeip_v3::policy_manager_impl());
-
-    // Test Structure.
-    vsomeip_sec_client_t its_client_struct;
-
-    its_client_struct.user = uid;
-    its_client_struct.group = gid;
-    its_client_struct.port = VSOMEIP_SEC_PORT_UNUSED;
-    its_client_struct.host = 0;
-
-    // Test method, expect false since we have yet to store a client.
-    ASSERT_FALSE(its_policy_manager->remove_client_to_sec_client_mapping(client_number));
-
-    // store a client to client mapping.
-    ASSERT_TRUE(its_policy_manager->store_client_to_sec_client_mapping(client_number, &its_client_struct));
-    its_policy_manager->store_sec_client_to_client_mapping(&its_client_struct, client_number);
-
-    // Test method, expect true since we stored the client previously.
-    ASSERT_TRUE(its_policy_manager->remove_client_to_sec_client_mapping(client_number));
-}
-
 TEST(security_policy_manager_test, parse_policy) {
     // Test pointer.
     std::unique_ptr<vsomeip_v3::policy_manager_impl> its_policy_manager(new vsomeip_v3::policy_manager_impl());
@@ -1521,141 +1416,88 @@ TEST(security_policy_manager_test, get_requester_policies) {
     ASSERT_FALSE(its_policy_set.empty());
 }
 
-TEST(security_policy_manager_test, get_clients) {
-    // Test pointer.
+TEST(security_policy_manager_test, get_requester_policies_matches_by_instance_not_method) {
+    // Regression test: get_requester_policies() must match a request against an offer by
+    // comparing the offer's instance interval against the request's *instance* interval. A prior
+    // bug compared it against the request's *method* interval instead.
     std::unique_ptr<vsomeip_v3::policy_manager_impl> its_policy_manager(new vsomeip_v3::policy_manager_impl());
 
-    // Test Structure.
-    vsomeip_sec_client_t its_client_struct;
+    constexpr vsomeip_v3::service_t offered_service = 0x1000;
+    constexpr vsomeip_v3::instance_t offered_instance = 0x0010;
 
-    its_client_struct.user = uid;
-    its_client_struct.group = gid;
-    its_client_struct.port = VSOMEIP_SEC_PORT_UNUSED;
-    its_client_struct.host = 0;
+    // The offerer's own policy. Not added to the manager - get_requester_policies only needs it
+    // to know what is being offered.
+    auto its_offerer_policy = std::make_shared<vsomeip_v3::policy>();
+    boost::icl::interval_set<vsomeip_v3::instance_t> its_offered_instances;
+    its_offered_instances.insert(boost::icl::interval<vsomeip_v3::instance_t>::closed(offered_instance, offered_instance));
+    its_offerer_policy->offers_ +=
+            std::make_pair(boost::icl::interval<vsomeip_v3::service_t>::closed(offered_service, offered_service), its_offered_instances);
 
-    // Add a policy.
-    // Policy shared pointer to be used for test set up.
-    std::shared_ptr<vsomeip_v3::policy> its_policy(new vsomeip_v3::policy());
+    // A requester whose request instance (0x0050) does not overlap offered_instance (0x0010),
+    // but whose method interval does equal it numerically.
+    constexpr vsomeip_v3::instance_t non_overlapping_instance = 0x0050;
+    constexpr vsomeip_v3::method_t method_equal_to_offered_instance = static_cast<vsomeip_v3::method_t>(offered_instance);
 
-    // Create an array of policy
-    vsomeip_v3::byte_t byte_array_[array_size]{uid_byte1,
-                                               uid_byte2,
-                                               uid_byte3,
-                                               uid_byte4,
-                                               gid_byte1,
-                                               gid_byte2,
-                                               gid_byte3,
-                                               gid_byte4,
-                                               request_length_byte1,
-                                               request_length_byte2,
-                                               request_length_byte3,
-                                               request_length_byte4,
-                                               request_service_byte1,
-                                               request_service_byte2,
-                                               id_array_length_byte1,
-                                               id_array_length_byte2,
-                                               id_array_length_byte3,
-                                               id_array_length_byte4,
-                                               request_instance_idlist_byte1,
-                                               request_instance_idlist_byte2,
-                                               request_instance_idlist_byte3,
-                                               request_instance_idlist_byte4,
-                                               instance_id_length_byte1,
-                                               instance_id_length_byte2,
-                                               instance_id_length_byte3,
-                                               instance_id_length_byte4,
-                                               instance_id_type_byte1,
-                                               instance_id_type_byte2,
-                                               instance_id_type_byte3,
-                                               instance_id_type_byte4,
-                                               instance_id_low_byte1,
-                                               instance_id_low_byte2,
-                                               instance_id_high_byte1,
-                                               instance_id_high_byte2,
-                                               request_method_idlist_byte1,
-                                               request_method_idlist_byte2,
-                                               request_method_idlist_byte3,
-                                               request_method_idlist_byte4,
-                                               method_id_length_byte1,
-                                               method_id_length_byte2,
-                                               method_id_length_byte3,
-                                               method_id_length_byte4,
-                                               method_id_type_byte1,
-                                               method_id_type_byte2,
-                                               method_id_type_byte3,
-                                               method_id_type_byte4,
-                                               method_id_low_byte1,
-                                               method_id_low_byte2,
-                                               method_id_high_byte1,
-                                               method_id_high_byte2,
-                                               offer_length_byte1,
-                                               offer_length_byte2,
-                                               offer_length_byte3,
-                                               offer_length_byte4,
-                                               offer_service_byte1,
-                                               offer_service_byte2,
-                                               offer_instance_idlist_byte1,
-                                               offer_instance_idlist_byte2,
-                                               offer_instance_idlist_byte3,
-                                               offer_instance_idlist_byte4,
-                                               instance_id_length_byte1,
-                                               instance_id_length_byte2,
-                                               instance_id_length_byte3,
-                                               instance_id_length_byte4,
-                                               instance_id_type_byte1,
-                                               instance_id_type_byte2,
-                                               instance_id_type_byte3,
-                                               instance_id_type_byte4,
-                                               instance_id_low_byte1,
-                                               instance_id_low_byte2,
-                                               instance_id_high_byte1,
-                                               instance_id_high_byte2,
-                                               instance2_id_length_byte1,
-                                               instance2_id_length_byte2,
-                                               instance2_id_length_byte3,
-                                               instance2_id_length_byte4,
-                                               instance2_id_type_byte1,
-                                               instance2_id_type_byte2,
-                                               instance2_id_type_byte3,
-                                               instance2_id_type_byte4,
-                                               instance2_id_low_byte1,
-                                               instance2_id_low_byte2};
+    boost::icl::interval_set<vsomeip_v3::method_t> its_methods;
+    its_methods.insert(
+            boost::icl::interval<vsomeip_v3::method_t>::closed(method_equal_to_offered_instance, method_equal_to_offered_instance));
 
-    const vsomeip_v3::byte_t* data_ptr_ = byte_array_;
-    uint32_t data_size_ = array_size;
+    auto its_requester_policy = std::make_shared<vsomeip_v3::policy>();
+    boost::icl::interval_map<vsomeip_v3::instance_t, boost::icl::interval_set<vsomeip_v3::method_t>> its_instance_methods;
+    its_instance_methods += std::make_pair(
+            boost::icl::interval<vsomeip_v3::instance_t>::closed(non_overlapping_instance, non_overlapping_instance), its_methods);
+    its_requester_policy->requests_ +=
+            std::make_pair(boost::icl::interval<vsomeip_v3::service_t>::closed(offered_service, offered_service), its_instance_methods);
 
-    std::unordered_set<vsomeip_v3::client_t> its_client_set = {};
+    its_policy_manager->update_security_policy(uid, gid, its_requester_policy);
 
-    // Filling in the policy.
-    ASSERT_TRUE(its_policy->deserialize(data_ptr_, data_size_));
+    std::set<std::shared_ptr<vsomeip_v3::policy>> its_requesters;
+    its_policy_manager->get_requester_policies(its_offerer_policy, its_requesters);
 
-    // Assert set is empty.
-    ASSERT_TRUE(its_client_set.empty());
+    // The request's instance (0x0050) does not overlap the offer's instance (0x0010), so there
+    // must be no match - regardless of the method interval's numeric value.
+    EXPECT_TRUE(its_requesters.empty());
+}
 
-    // Test method.
-    its_policy_manager->get_clients(uid, gid, its_client_set);
+TEST(security_policy_manager_test, get_requester_policies_content) {
+    // Complements the check above: when the request's instance interval genuinely overlaps the
+    // offer's instance, get_requester_policies() must return a policy carrying exactly the
+    // overlapping service/instance range together with the request's methods.
+    std::unique_ptr<vsomeip_v3::policy_manager_impl> its_policy_manager(new vsomeip_v3::policy_manager_impl());
 
-    // Since no client was added, expect the set to remain empty.
-    ASSERT_TRUE(its_client_set.empty());
+    constexpr vsomeip_v3::service_t offered_service = 0x1000;
+    constexpr vsomeip_v3::instance_t offered_instance = 0x0010;
+    constexpr vsomeip_v3::method_t requested_method = 0x0005;
 
-    // Add client to manager.
-    ASSERT_TRUE(its_policy_manager->store_client_to_sec_client_mapping(client_number, &its_client_struct));
+    auto its_offerer_policy = std::make_shared<vsomeip_v3::policy>();
+    boost::icl::interval_set<vsomeip_v3::instance_t> its_offered_instances;
+    its_offered_instances.insert(boost::icl::interval<vsomeip_v3::instance_t>::closed(offered_instance, offered_instance));
+    its_offerer_policy->offers_ +=
+            std::make_pair(boost::icl::interval<vsomeip_v3::service_t>::closed(offered_service, offered_service), its_offered_instances);
 
-    // Test method.
-    its_policy_manager->get_clients(uid, gid, its_client_set);
+    boost::icl::interval_set<vsomeip_v3::method_t> its_methods;
+    its_methods.insert(boost::icl::interval<vsomeip_v3::method_t>::closed(requested_method, requested_method));
 
-    // Expect false since we added a client to the manager.
-    ASSERT_FALSE(its_client_set.empty());
-    ASSERT_EQ(its_client_set.size(), 1);
+    auto its_requester_policy = std::make_shared<vsomeip_v3::policy>();
+    boost::icl::interval_map<vsomeip_v3::instance_t, boost::icl::interval_set<vsomeip_v3::method_t>> its_instance_methods;
+    its_instance_methods +=
+            std::make_pair(boost::icl::interval<vsomeip_v3::instance_t>::closed(offered_instance, offered_instance), its_methods);
+    its_requester_policy->requests_ +=
+            std::make_pair(boost::icl::interval<vsomeip_v3::service_t>::closed(offered_service, offered_service), its_instance_methods);
 
-    // Add client to manager.
-    ASSERT_TRUE(its_policy_manager->store_client_to_sec_client_mapping(client_number + 1, &its_client_struct));
+    its_policy_manager->update_security_policy(uid, gid, its_requester_policy);
 
-    // test method.
-    its_policy_manager->get_clients(uid, gid, its_client_set);
+    std::set<std::shared_ptr<vsomeip_v3::policy>> its_requesters;
+    its_policy_manager->get_requester_policies(its_offerer_policy, its_requesters);
 
-    // Expect set to have 2 entries.
-    ASSERT_EQ(its_client_set.size(), 2);
+    ASSERT_EQ(1u, its_requesters.size());
+    auto const& its_result = *its_requesters.begin();
+
+    auto found_service = its_result->requests_.find(offered_service);
+    ASSERT_NE(found_service, its_result->requests_.end());
+    auto found_instance = found_service->second.find(offered_instance);
+    ASSERT_NE(found_instance, found_service->second.end());
+    EXPECT_TRUE(boost::icl::contains(found_instance->second, requested_method));
 }
 
 TEST(security_policy_manager_test, get_policy_extension_path) {

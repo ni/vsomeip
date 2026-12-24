@@ -3,9 +3,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-#include <algorithm>
-#include <iomanip>
-
 #include <vsomeip/constants.hpp>
 
 #include "logger_ext.hpp"
@@ -227,13 +224,7 @@ bool eventgroupinfo::update_remote_subscription(const std::shared_ptr<remote_sub
                                                 const std::chrono::steady_clock::time_point& _expiration, std::set<client_t>& _changed,
                                                 remote_subscription_id_t& _id, const bool _is_subscribe) {
 
-    bool its_result(false);
-
-    if (_subscription == nullptr) {
-        VSOMEIP_ERROR_P << "Received ptr is null";
-        return its_result;
-    }
-
+    bool its_result = false;
     std::shared_ptr<endpoint_definition> its_subscriber;
     std::set<std::shared_ptr<event>> its_events;
 
@@ -248,15 +239,7 @@ bool eventgroupinfo::update_remote_subscription(const std::shared_ptr<remote_sub
 
                 // Copy acknowledgment states from existing subscription
                 for (const auto its_client : _subscription->get_clients()) {
-                    auto its_state = its_item.second->get_client_state(its_client);
-                    if (_is_subscribe && its_state == remote_subscription_state_e::SUBSCRIPTION_UNKNOWN) {
-                        // We met the current subscription object during its
-                        // unsubscribe process. Therefore, trigger a resubscription.
-                        its_state = remote_subscription_state_e::SUBSCRIPTION_PENDING;
-                        _changed.insert(its_client);
-                    }
-
-                    _subscription->set_client_state(its_client, its_state);
+                    _subscription->set_client_state(its_client, its_item.second->get_client_state(its_client));
                 }
 
                 if (_is_subscribe) {
@@ -264,6 +247,14 @@ bool eventgroupinfo::update_remote_subscription(const std::shared_ptr<remote_sub
                         // New clients:
                         // Let this be a child subscription
                         _subscription->set_parent(its_item.second);
+                        // Since clients are inherited from the parent subscription,
+                        // to only include the new clients in the child subscription
+                        // the previously existing clients are removed.
+                        for (const auto its_client : _subscription->get_clients()) {
+                            if (_changed.find(its_client) == _changed.end()) {
+                                _subscription->remove_client(its_client);
+                            }
+                        }
                         update_id();
                         _subscription->set_id(id_);
                         subscriptions_[id_] = _subscription;
@@ -277,6 +268,11 @@ bool eventgroupinfo::update_remote_subscription(const std::shared_ptr<remote_sub
                             its_item.second->set_answers(its_item.second->get_answers() + 1);
                             _subscription->set_parent(its_item.second);
                             _subscription->set_answers(0);
+                            // The still-pending parent will emit the initial events; this merged child
+                            // must not repeat them, unless a StopSubscribe/Subscribe explicitly forces it.
+                            if (!_subscription->force_initial_events()) {
+                                _subscription->set_initial(false);
+                            }
                         }
                     }
                 } else {
@@ -288,6 +284,47 @@ bool eventgroupinfo::update_remote_subscription(const std::shared_ptr<remote_sub
                 its_result = true;
                 break;
             }
+        }
+    }
+
+    if (its_subscriber) {
+        {
+            std::scoped_lock its_lock(events_mutex_);
+            for (const auto& its_event : events_) {
+                its_events.insert(its_event);
+            }
+        }
+        for (const auto& its_event : its_events) {
+            its_event->remove_pending(its_subscriber);
+        }
+    }
+
+    return its_result;
+}
+
+bool eventgroupinfo::unsubscribe_remote_subscription(const std::shared_ptr<remote_subscription>& _subscription,
+                                                     std::set<client_t>& _removed) {
+
+    if (_subscription == nullptr) {
+        VSOMEIP_ERROR_P << "Received ptr is null";
+        return false;
+    }
+
+    std::shared_ptr<endpoint_definition> its_subscriber;
+    std::set<std::shared_ptr<event>> its_events;
+
+    {
+        std::scoped_lock its_lock(subscriptions_mutex_);
+
+        const auto its_entry = subscriptions_.find(_subscription->get_id());
+        if (its_entry == subscriptions_.end() || its_entry->second != _subscription) {
+            return false;
+        }
+
+        _removed = _subscription->update(_subscription->get_clients(), std::chrono::steady_clock::now(), false);
+
+        if (_subscription->is_pending()) {
+            its_subscriber = _subscription->get_subscriber();
         }
     }
 
@@ -305,7 +342,7 @@ bool eventgroupinfo::update_remote_subscription(const std::shared_ptr<remote_sub
         }
     }
 
-    return its_result;
+    return true;
 }
 
 bool eventgroupinfo::is_remote_subscription_limit_reached(const std::shared_ptr<remote_subscription>& _subscription) {
@@ -337,10 +374,6 @@ bool eventgroupinfo::is_remote_subscription_limit_reached(const std::shared_ptr<
 
 remote_subscription_id_t eventgroupinfo::add_remote_subscription(const std::shared_ptr<remote_subscription>& _subscription) {
 
-    if (_subscription == nullptr) {
-        VSOMEIP_ERROR_P << "Received ptr is null";
-        return id_;
-    }
     std::scoped_lock its_lock(subscriptions_mutex_);
 
     update_id();
@@ -382,7 +415,7 @@ void eventgroupinfo::remove_remote_subscription(const remote_subscription_id_t _
         }
     }
 
-    subscriptions_.erase(_id);
+    subscriptions_.erase(find_subscription);
 }
 
 void eventgroupinfo::clear_remote_subscriptions() {

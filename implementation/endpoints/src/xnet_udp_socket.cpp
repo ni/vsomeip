@@ -56,7 +56,6 @@ xnet_udp_socket::xnet_udp_socket(boost::asio::io_context& _io, nxIpStackRef_t xn
       io_context_(_io),
       xnet_stack_(xnet_stack),
       is_ipv6_(false),
-      non_blocking_mode_(false),
       cancel_epoch_(0) {
 }
 
@@ -135,29 +134,13 @@ void xnet_udp_socket::close(boost::system::error_code& ec) {
         if (xnet_api::nxclose(socket_) == SOCKET_ERROR_VALUE) {
             ec = xnet_socket_helper::get_xnet_error();
             socket_ = nxINVALID_SOCKET;
-            non_blocking_mode_ = false;
             stop_worker_threads();
             return;
         }
         socket_ = nxINVALID_SOCKET;
-        non_blocking_mode_ = false;
     }
     ec.clear();
     stop_worker_threads();
-}
-
-bool xnet_udp_socket::native_non_blocking() const { 
-    if (!is_open()) {
-        return false;
-    }
-
-    int mode = 0;
-    nxsocklen_t opt_len = static_cast<nxsocklen_t>(sizeof(mode));
-    if (xnet_api::nxgetsockopt(socket_, nxSOL_SOCKET, nxSO_NONBLOCK, &mode, &opt_len) != SOCKET_ERROR_VALUE
-        && opt_len >= static_cast<nxsocklen_t>(sizeof(mode))) {
-        return mode != 0;
-    }
-    return non_blocking_mode_;
 }
 
 void xnet_udp_socket::native_non_blocking(bool mode, boost::system::error_code& ec) { 
@@ -172,7 +155,6 @@ void xnet_udp_socket::native_non_blocking(bool mode, boost::system::error_code& 
         return;
     }
     
-    non_blocking_mode_ = mode;
     ec.clear();
 }
 
@@ -187,19 +169,6 @@ void xnet_udp_socket::set_option(boost::asio::ip::udp::socket::reuse_address ra,
         ec = xnet_socket_helper::get_xnet_error();
         return;
     }
-
-    ec.clear();
-}
-
-void xnet_udp_socket::set_option(boost::asio::ip::udp::socket::broadcast broad, boost::system::error_code& ec) { 
-    if (!is_open()) {
-        ec = boost::asio::error::bad_descriptor;
-        return;
-    }
-
-    (void)broad;
-
-    xnet_socket_helper::make_unsupported_option_warning(VSOMEIP_LOG_PREFIX, "broadcast", "XNET stack does not expose nxSO_BROADCAST");
 
     ec.clear();
 }
@@ -346,30 +315,6 @@ void xnet_udp_socket::set_option(boost::asio::ip::multicast::outbound_interface 
 void xnet_udp_socket::set_option([[maybe_unused]] udp_bind_to_device _opt, boost::system::error_code& _ec) {
     if (!is_open()) { _ec = boost::asio::error::bad_descriptor; return; }
     // SO_BINDTODEVICE is not supported by the XNET stack
-    _ec = boost::asio::error::operation_not_supported;
-}
-
-void xnet_udp_socket::set_option([[maybe_unused]] udp_packet_info_ip4 _opt, boost::system::error_code& _ec) {
-    if (!is_open()) { _ec = boost::asio::error::bad_descriptor; return; }
-    // IP_PKTINFO is not supported by the XNET stack
-    _ec = boost::asio::error::operation_not_supported;
-}
-
-void xnet_udp_socket::set_option([[maybe_unused]] udp_packet_info_ip6 _opt, boost::system::error_code& _ec) {
-    if (!is_open()) { _ec = boost::asio::error::bad_descriptor; return; }
-    // IPV6_RECVPKTINFO is not supported by the XNET stack
-    _ec = boost::asio::error::operation_not_supported;
-}
-
-void xnet_udp_socket::set_option([[maybe_unused]] udp_send_timeout _opt, boost::system::error_code& _ec) {
-    if (!is_open()) { _ec = boost::asio::error::bad_descriptor; return; }
-    // SO_SNDTIMEO is not supported by the XNET stack
-    _ec = boost::asio::error::operation_not_supported;
-}
-
-void xnet_udp_socket::set_option([[maybe_unused]] udp_receive_timeout _opt, boost::system::error_code& _ec) {
-    if (!is_open()) { _ec = boost::asio::error::bad_descriptor; return; }
-    // SO_RCVTIMEO is not supported by the XNET stack
     _ec = boost::asio::error::operation_not_supported;
 }
 

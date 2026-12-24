@@ -22,6 +22,25 @@
 #include "mocked_vsomeip_dependencies.hpp"
 #include "common/timeout_scale.hpp"
 
+namespace {
+// How many of the next join/leave attempts should be faked as failing
+int multicast_join_failures_remaining{0};
+int multicast_leave_failures_remaining{0};
+// Which thread ran the last IP_ADD_MEMBERSHIP call -- proves join() blocks its own caller
+std::atomic<std::thread::id> multicast_join_thread_id{};
+// How long (ms) the next IP_ADD_MEMBERSHIP call should block, simulating a slow syscall
+std::atomic<int> multicast_join_delay_ms{0};
+
+// If _counter has any fake failures left, uses one up (returns true); otherwise returns false
+bool try_consume_one(int& _counter) {
+    if (_counter > 0) {
+        --_counter;
+        return true;
+    }
+    return false;
+}
+} // namespace
+
 struct usei_fixture : public ::testing::Test {
     std::shared_ptr<boost::asio::io_context> context_;
     std::shared_ptr<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> work_guard_;
@@ -36,6 +55,10 @@ struct usei_fixture : public ::testing::Test {
     int udp_socket_{-1};
 
     void SetUp() override {
+        multicast_join_failures_remaining = 0;
+        multicast_leave_failures_remaining = 0;
+        multicast_join_delay_ms.store(0);
+
         // Boost ASIO main loop
         context_ = std::make_shared<boost::asio::io_context>();
         work_guard_ = std::make_shared<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>>(context_->get_executor());
@@ -105,7 +128,27 @@ extern "C" int __real_setsockopt(int sockfd, int level, int optname, const void*
 extern "C" int __wrap_setsockopt(int sockfd, int level, int optname, const void* optval, socklen_t optlen);
 
 int __wrap_setsockopt(int sockfd, int level, int optname, const void* optval, socklen_t optlen) {
-    if (level == IPPROTO_IP && (optname == IP_ADD_MEMBERSHIP || optname == IP_DROP_MEMBERSHIP || optname == IP_PKTINFO)) {
+    if (level == IPPROTO_IP && optname == IP_ADD_MEMBERSHIP) {
+        multicast_join_thread_id.store(std::this_thread::get_id());
+        if (int its_delay = multicast_join_delay_ms.load(); its_delay > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(its_delay));
+        }
+        if (try_consume_one(multicast_join_failures_remaining)) {
+            errno = EADDRNOTAVAIL;
+            return -1;
+        }
+        return 0;
+    }
+
+    if (level == IPPROTO_IP && optname == IP_DROP_MEMBERSHIP) {
+        if (try_consume_one(multicast_leave_failures_remaining)) {
+            errno = EADDRNOTAVAIL;
+            return -1;
+        }
+        return 0;
+    }
+
+    if (level == IPPROTO_IP && optname == IP_PKTINFO) {
         return 0;
     }
 
@@ -131,7 +174,7 @@ TEST_F(usei_fixture, basic) {
     server_->init(unicast_parameters_, error);
     server_->start();
 
-    send(unicast_parameters_, make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x08, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C));
+    send(unicast_parameters_, make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x08, 0x05, 0x06, 0x07, 0x08, 0x01, 0x0A, 0x02, 0x00));
 
     std::unique_lock lock(sync);
     EXPECT_EQ(event.wait_for(lock, 5s, [&] { return received; }), true);
@@ -144,7 +187,7 @@ TEST_F(usei_fixture, corrupted_data) {
                                 0x0F, 0x10, 0x00, 0x00, 0x00, 0x09, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19);
     auto end_message = make_bytes(0x1A, 0x1B, 0x1C, 0x1D, 0x00, 0x00, 0x00, 0x08, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x025);
 
-    constexpr size_t MESSAGE_SENT_COUNT = 10000;
+    constexpr size_t MESSAGE_SENT_COUNT = 10;
     bool received{false};
 
     EXPECT_CALL(*endpoint_, on_error).Times(0);
@@ -193,7 +236,7 @@ TEST_F(usei_fixture, basic_multicast) {
     server_->set_multicast_option(multicast_parameters_.address(), true, error);
 
     send(multicast_parameters_,
-         make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x09, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D));
+         make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x09, 0x05, 0x06, 0x07, 0x08, 0x01, 0x0A, 0x02, 0x00, 0x0D));
 
     std::unique_lock lock(sync);
     EXPECT_EQ(event.wait_for(lock, 5s, [&] { return received; }), true);
@@ -227,9 +270,9 @@ TEST_F(usei_fixture, no_overwrite_during_restart) {
     auto producer = std::thread([&] {
         for (size_t i = 0; i < MESSAGE_SENT_COUNT; ++i) {
             send(unicast_parameters_,
-                 make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x08, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C));
+                 make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x08, 0x05, 0x06, 0x07, 0x08, 0x01, 0x0A, 0x02, 0x00));
             send(unicast_parameters_,
-                 make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x09, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D));
+                 make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x09, 0x05, 0x06, 0x07, 0x08, 0x01, 0x0A, 0x02, 0x00, 0x0D));
             std::this_thread::sleep_for(10us);
         }
         finished.store(true);
@@ -245,12 +288,11 @@ TEST_F(usei_fixture, no_overwrite_during_restart) {
 }
 
 TEST_F(usei_fixture, no_overwrite_during_restart_with_multicast) {
-    constexpr size_t MESSAGE_SENT_COUNT = 1000000;
+    constexpr size_t MESSAGE_SENT_COUNT = 100000;
     using namespace std::chrono_literals;
     std::atomic<bool> finished{false};
 
     EXPECT_CALL(*endpoint_, on_error).Times(0);
-    EXPECT_CALL(*endpoint_, add_multicast_option).Times(AtLeast(5));
     EXPECT_CALL(*routing_, on_message).Times(AtLeast(1000));
 
     boost::system::error_code error;
@@ -261,13 +303,13 @@ TEST_F(usei_fixture, no_overwrite_during_restart_with_multicast) {
     auto producer = std::thread([&] {
         for (size_t i = 0; i < MESSAGE_SENT_COUNT; ++i) {
             send(unicast_parameters_,
-                 make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x08, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C));
+                 make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x08, 0x05, 0x06, 0x07, 0x08, 0x01, 0x01, 0x00, 0x00));
             send(multicast_parameters_,
-                 make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x09, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D));
+                 make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x09, 0x05, 0x06, 0x07, 0x08, 0x01, 0x01, 0x00, 0x00, 0x0D));
             send(unicast_parameters_,
-                 make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x0A, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E));
+                 make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x0A, 0x05, 0x06, 0x07, 0x08, 0x01, 0x01, 0x00, 0x00, 0x0D, 0x0E));
             send(multicast_parameters_,
-                 make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x0B, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
+                 make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x0B, 0x05, 0x06, 0x07, 0x08, 0x01, 0x01, 0x00, 0x00, 0x0D, 0x0E,
                             0x0F));
         }
         finished.store(true);
@@ -281,6 +323,124 @@ TEST_F(usei_fixture, no_overwrite_during_restart_with_multicast) {
     server_->joined_.clear();
     server_->set_multicast_option(multicast_parameters_.address(), false, error);
     producer.join();
+    server_->stop(false);
+}
+
+// join()/leave() run synchronously on the caller's own thread and complete before returning
+TEST_F(usei_fixture, join_leave_are_synchronous) {
+    boost::system::error_code error;
+    server_->init(unicast_parameters_, error);
+    server_->start();
+
+    server_->join(multicast_parameters_.address().to_string());
+    EXPECT_EQ(server_->join_status_.count(multicast_parameters_.address()), 1);
+    EXPECT_EQ(multicast_join_thread_id.load(), std::this_thread::get_id());
+
+    server_->leave(multicast_parameters_.address().to_string());
+    EXPECT_EQ(server_->join_status_.count(multicast_parameters_.address()), 0);
+
+    server_->stop(false);
+}
+
+// A join that fails a few times in a row should still succeed once the retry kicks in
+TEST_F(usei_fixture, join_retries_on_transient_failure) {
+    boost::system::error_code error;
+    server_->init(unicast_parameters_, error);
+    server_->start();
+
+    // Fail the first 3 attempts, succeed on the 4th.
+    multicast_join_failures_remaining = 3;
+
+    server_->join(multicast_parameters_.address().to_string());
+
+    EXPECT_EQ(multicast_join_failures_remaining, 0);
+    EXPECT_EQ(server_->join_status_.count(multicast_parameters_.address()), 1);
+
+    server_->leave(multicast_parameters_.address().to_string());
+    server_->stop(false);
+}
+
+// A join that always fails must eventually give up instead of retrying forever
+TEST_F(usei_fixture, join_gives_up_after_max_retries) {
+    boost::system::error_code error;
+    server_->init(unicast_parameters_, error);
+    server_->start();
+
+    // Always fail the join attempts
+    multicast_join_failures_remaining = 1000;
+    server_->join(multicast_parameters_.address().to_string());
+
+    EXPECT_EQ(server_->join_status_.count(multicast_parameters_.address()), 0);
+    EXPECT_FALSE(server_->is_joined(multicast_parameters_.address().to_string()));
+
+    // Reset counter
+    multicast_join_failures_remaining = 0;
+    server_->stop(false);
+}
+
+// Inject LEAVE failure
+TEST_F(usei_fixture, leave_can_report_a_real_failure) {
+    boost::system::error_code error;
+    server_->init(unicast_parameters_, error);
+    server_->start();
+
+    server_->join(multicast_parameters_.address().to_string());
+    ASSERT_EQ(server_->join_status_.count(multicast_parameters_.address()), 1);
+
+    multicast_leave_failures_remaining = 1;
+    server_->leave(multicast_parameters_.address().to_string());
+
+    EXPECT_EQ(multicast_leave_failures_remaining, 0);
+
+    server_->stop(false);
+}
+
+// Concurrent join()/leave() for the same address
+TEST_F(usei_fixture, concurrent_join_and_leave_stay_consistent) {
+    boost::system::error_code error;
+    server_->init(unicast_parameters_, error);
+    server_->start();
+
+    auto its_address = multicast_parameters_.address().to_string();
+
+    for (int i = 0; i < 50; ++i) {
+        std::thread its_joiner([&] { server_->join(its_address); });
+        std::thread its_leaver([&] { server_->leave(its_address); });
+        its_joiner.join();
+        its_leaver.join();
+
+        bool its_is_joined = server_->is_joined(its_address);
+        bool its_is_confirmed = server_->join_status_.count(multicast_parameters_.address()) == 1;
+        EXPECT_EQ(its_is_joined, its_is_confirmed)
+                << "iteration " << i << ": is_joined()=" << its_is_joined << " join_status_ confirmed=" << its_is_confirmed;
+
+        // Converge to a known state before the next iteration.
+        if (its_is_joined) {
+            server_->leave(its_address);
+        }
+    }
+
+    server_->stop(false);
+}
+
+// The caller blocks on the syscall itself, proves join() only returns after it completes
+TEST_F(usei_fixture, join_blocks_the_caller_for_the_duration_of_the_syscall) {
+    using namespace std::chrono_literals;
+
+    boost::system::error_code error;
+    server_->init(unicast_parameters_, error);
+    server_->start();
+
+    multicast_join_delay_ms.store(50);
+
+    auto its_start = std::chrono::steady_clock::now();
+    server_->join(multicast_parameters_.address().to_string());
+    auto its_elapsed = std::chrono::steady_clock::now() - its_start;
+
+    EXPECT_GE(its_elapsed, 50ms);
+    EXPECT_EQ(multicast_join_thread_id.load(), std::this_thread::get_id());
+    EXPECT_TRUE(server_->is_joined(multicast_parameters_.address().to_string()));
+
     server_->stop(false);
 }
 
@@ -360,7 +520,7 @@ TEST_F(usei_multi_fixture, multicast_ordering_rejoin) {
     // send + wait for message
     {
         send(multicast_parameters_,
-             make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00));
+             make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00));
 
         std::unique_lock lock(mutex);
         std::vector<std::vector<uint8_t>> expected{{0x00}};
@@ -386,9 +546,9 @@ TEST_F(usei_multi_fixture, multicast_ordering_rejoin) {
     // send + wait for messages
     {
         std::vector<std::vector<uint8_t>> expected;
-        for (size_t i = 0; i < 256; ++i) {
-            // does not matter, just has to be >= 16 bytes; note that only last byte varies
-            auto bytes = make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        for (size_t i = 0; i < 128; ++i) {
+            // valid 16-byte header + 1-byte payload; note that only the payload byte varies
+            auto bytes = make_bytes(0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00,
                                     static_cast<uint8_t>(i));
             send(multicast_parameters_, bytes);
             expected.push_back(

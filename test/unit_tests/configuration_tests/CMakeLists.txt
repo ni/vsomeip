@@ -6,10 +6,10 @@
 project("unit_tests_configuration_tests" LANGUAGES CXX)
 
 set(TEST_SRCS
-    ../main.cpp
+    main.cpp
     mock_configuration.cpp
     test_configuration.cpp
-    ${CMAKE_SOURCE_DIR}/implementation/configuration/src/configuration_plugin_impl.cpp
+    test_logger_configuration.cpp
 )
 
 add_executable(
@@ -22,7 +22,6 @@ target_link_libraries(
     gtest
     gmock
     ${VSOMEIP_NAME}-test
-    ${VSOMEIP_NAME}-cfg-test
     ${Boost_LIBRARIES}
     vsomeip_utilities
 )

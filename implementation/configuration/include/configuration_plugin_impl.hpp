@@ -6,11 +6,14 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
+#include <vector>
 
-#include <vsomeip/plugin.hpp>
-
+#include "configuration_element.hpp"
 #include "configuration_plugin.hpp"
 
 namespace vsomeip_v3 {
@@ -20,8 +23,14 @@ class configuration_impl;
 
 } // namespace cfg
 
-class configuration_plugin_impl : public configuration_plugin, public plugin_impl<configuration_plugin_impl> {
+// The configuration used to be loaded as a runtime plugin (libvsomeip3-cfg).
+// It is now compiled directly into libvsomeip3, but we keep this class as a
+// process-wide singleton so that multiple application_impl instances in the
+// same process continue to share a single configuration per name.
+class configuration_plugin_impl : public configuration_plugin {
 public:
+    static configuration_plugin_impl& get();
+
     configuration_plugin_impl();
     virtual ~configuration_plugin_impl();
 
@@ -35,6 +44,13 @@ public:
 
     void clear_configurations() override;
 
+    struct bootstrap_documents {
+        std::set<std::string, std::less<>> input_;
+        std::vector<configuration_element> elements_;
+    };
+    void store_bootstrap_documents(bootstrap_documents&& _documents);
+    std::optional<bootstrap_documents> take_bootstrap_documents(const std::set<std::string, std::less<>>& _input);
+
 protected:
     // Overridable factory — tests replace this to inject mock configurations.
     virtual std::shared_ptr<cfg::configuration_impl> make_configuration(const std::string& _path);
@@ -44,6 +60,10 @@ private:
 
     std::mutex mutex_;
     std::map<std::string, std::shared_ptr<cfg::configuration_impl>> configurations_;
+
+    // Extra mutex as mutex_ is held while load() runs, and load() takes the documents.
+    std::mutex bootstrap_documents_mutex_;
+    std::optional<bootstrap_documents> bootstrap_documents_;
 };
 
 } // namespace vsomeip_v3
